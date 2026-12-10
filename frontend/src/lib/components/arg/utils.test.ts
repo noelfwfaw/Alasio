@@ -2,66 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   type ArgData,
   type InfoData,
+  getAdvancedLevel,
   getArgName,
   getDashboardPairText,
   i18nTextToLines,
   i18nTextToOneLine,
-  isDashboardInternalArg,
-  isDashboardPairArg,
+  isArgModified,
 } from "./utils.svelte";
-
-describe("TestIsDashboardInternalArg", () => {
-  it.each([
-    ["_info", "Amount"],
-    ["Value", "Amount"],
-    ["Value", "Progress"],
-    ["Value", "DynamicTotal"],
-    ["Value", "SoftTotal"],
-    ["Time", "Progress"],
-    ["ServerUpdate", "Planner"],
-    ["Total", "DynamicTotal"],
-    ["Total", "SoftTotal"],
-    ["Progress", "Planner"],
-    ["Eta", "Planner"],
-  ])("hides %s of %s", (argKey, dashboardType) => {
-    expect(isDashboardInternalArg(argKey, dashboardType)).toBe(true);
-  });
-
-  it.each([
-    ["Total", "Total"],
-    ["Total", "Amount"],
-    ["Value", "Planner"],
-    ["Progress", "Progress"],
-    ["Progress", "Amount"],
-    ["Eta", "Progress"],
-    ["GreenValue", "Planner"],
-    ["GreenTotal", "Planner"],
-  ])("keeps %s of %s visible", (argKey, dashboardType) => {
-    expect(isDashboardInternalArg(argKey, dashboardType)).toBe(false);
-  });
-});
 
 function pairArg(value: any): ArgData {
   return { task: "Dashboard", group: "Planner", arg: "Arg", dt: "input-int", value };
 }
-
-describe("TestIsDashboardPairArg", () => {
-  it("accepts both sides of a complete pair", () => {
-    const group = { GreenValue: pairArg(8), GreenTotal: pairArg(10) };
-    expect(isDashboardPairArg("GreenValue", group)).toBe(true);
-    expect(isDashboardPairArg("GreenTotal", group)).toBe(true);
-  });
-
-  it("rejects unpaired args", () => {
-    expect(isDashboardPairArg("GreenValue", { GreenValue: pairArg(8) })).toBe(false);
-    expect(isDashboardPairArg("GreenTotal", { GreenTotal: pairArg(10) })).toBe(false);
-  });
-
-  it("rejects non-pair args", () => {
-    expect(isDashboardPairArg("Custom", { Custom: pairArg(1) })).toBe(false);
-    expect(isDashboardPairArg("Progress", { Progress: pairArg(80) })).toBe(false);
-  });
-});
 
 describe("TestGetDashboardPairText", () => {
   it("returns empty without a complete pair", () => {
@@ -126,6 +77,67 @@ describe("TestGetArgName", () => {
   it("falls back to {group}.{arg} without a name", () => {
     expect(getArgName(namedArg(undefined))).toBe("Group.Mode");
     expect(getArgName({ group: "", arg: "_info", card: "card" } as InfoData)).toBe("<UnknownGroup>._info");
+  });
+});
+
+function defaultedArg(value: any, defaultValue: any, hasDefault = true): ArgData {
+  const arg: ArgData = { task: "Task", group: "Group", arg: "Mode", dt: "input", value };
+  if (hasDefault) arg.default = defaultValue;
+  return arg;
+}
+
+function advancedArg(advanced: ArgData["advanced"]): ArgData {
+  return { task: "Task", group: "Group", arg: "Mode", dt: "input", value: 1, advanced };
+}
+
+describe("TestGetAdvancedLevel", () => {
+  it("reads a row without the field as a plain setting", () => {
+    expect(getAdvancedLevel({ task: "Task", group: "Group", arg: "Mode", dt: "input", value: 1 })).toBe(0);
+    expect(getAdvancedLevel(advancedArg(0))).toBe(0);
+    expect(getAdvancedLevel(advancedArg(false))).toBe(0);
+  });
+
+  it("keeps the explicit levels", () => {
+    expect(getAdvancedLevel(advancedArg(1))).toBe(1);
+    expect(getAdvancedLevel(advancedArg(2))).toBe(2);
+  });
+
+  it("reads the legacy bool as the level it stood for", () => {
+    // a config generated before the levels existed wrote `advanced: true` for
+    // a row that waited for the advanced settings, which is level 1
+    expect(getAdvancedLevel(advancedArg(true))).toBe(1);
+  });
+});
+
+describe("TestIsArgModified", () => {
+  it("treats a row without a default as unchanged", () => {
+    expect(isArgModified(defaultedArg("changed", undefined, false))).toBe(false);
+    expect(isArgModified({ task: "Task", group: "Group", arg: "Mode", dt: "input", value: 1 })).toBe(false);
+  });
+
+  it("compares scalar values by value", () => {
+    expect(isArgModified(defaultedArg(1, 1))).toBe(false);
+    expect(isArgModified(defaultedArg(1, 2))).toBe(true);
+    expect(isArgModified(defaultedArg(0, 0))).toBe(false);
+    expect(isArgModified(defaultedArg("cn", "cn"))).toBe(false);
+    expect(isArgModified(defaultedArg("cn", "en"))).toBe(true);
+    expect(isArgModified(defaultedArg("", ""))).toBe(false);
+    expect(isArgModified(defaultedArg(false, false))).toBe(false);
+    expect(isArgModified(defaultedArg(false, true))).toBe(true);
+    expect(isArgModified(defaultedArg(null, null))).toBe(false);
+    expect(isArgModified(defaultedArg(null, false))).toBe(true);
+  });
+
+  it("compares the arrays of a filter value in order", () => {
+    expect(isArgModified(defaultedArg(["a", "b"], ["a", "b"]))).toBe(false);
+    expect(isArgModified(defaultedArg(["a", "b"], ["b", "a"]))).toBe(true);
+    expect(isArgModified(defaultedArg(["a"], ["a", "b"]))).toBe(true);
+    expect(isArgModified(defaultedArg([], []))).toBe(false);
+  });
+
+  it("compares nested objects regardless of their key order", () => {
+    expect(isArgModified(defaultedArg({ a: 1, b: [2, 3] }, { b: [2, 3], a: 1 }))).toBe(false);
+    expect(isArgModified(defaultedArg({ a: 1, b: [2, 3] }, { a: 1, b: [3, 2] }))).toBe(true);
   });
 });
 

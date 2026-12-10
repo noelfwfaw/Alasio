@@ -1,6 +1,6 @@
 import threading
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Union
 
 from msgspec import NODEFAULT, Struct
 from msgspecerror import get_class_annotation_dict, load_msgpack_with_default
@@ -14,6 +14,7 @@ from alasio.config.const import DataInconsistent
 from alasio.config.entry.mod import Mod
 from alasio.config.entry.mod_entry import ModEntry
 from alasio.config.entry.model import ConfigSetEvent
+from alasio.config.repair.worker import WorkerRepair
 from alasio.config.table.config import AlasioConfigTable, ConfigRow
 from alasio.config.table.key import AlasioKeyTable
 from alasio.db.conn import SQLITE_POOL
@@ -89,6 +90,7 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             '_dict_row',
             '_dict_group',
             '_modified',
+            '_repair',
             '_override_config',
             '_override_const',
             '_override_prev_config',
@@ -99,6 +101,7 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             # cached_property
             '_annotations',
             '_annotations_alasio',
+            '_mod_mismatch',
             'servertime',
             'bound',
         )
@@ -116,6 +119,12 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         except AttributeError:
             raise DataInconsistent(f'{self.__class__.__name__} has no "entry" defined') from None
         self.mod = Mod(entry)
+        # Repair of the stored rows, run in a thread of this process: the values
+        # a task reads are the ones a pass would write, so the write-back does
+        # not have to finish before the task starts.
+        # None until the scheduler asks for the one pass of this process, see
+        # request_repair(): a config nothing repairs never builds it.
+        self._repair: "Union[WorkerRepair, None]" = None
         # Task to run and bind.
         # Task means the name of the function to run in AzurLaneAutoScript class.
         self.task = task
@@ -216,8 +225,11 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
                 dict_row[key] = row.value
             self._dict_row = dict_row
             self._dict_group = {}
-            # check mod
-            self._check_config_mod()
+            # check mod: claim a new config for this mod and record whether the
+            # rows belong to another one. Read here, under the lock and once per
+            # load, because the key table is the record the whole load trusts;
+            # release() drops the answer with the rest of the cache
+            _ = self._mod_mismatch
             # finish
             self._config_cached = True
 
@@ -250,10 +262,21 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
 
             cached_property.pop(self, 'bound')
             cached_property.pop(self, 'servertime')
+            cached_property.pop(self, '_mod_mismatch')
 
-    def _check_config_mod(self):
+    @cached_property
+    def _mod_mismatch(self):
         """
-        Check if loading config with the correct mod
+        Whether this config records another mod than the one it is loaded with.
+
+        A config of another mod is not repaired: the models of this mod would
+        write rows that mod wrote, so the read path keeps its fallback value and
+        no pass rewrites or deletes them. A config without a recorded mod is
+        claimed for this mod instead, which is the side effect of the read path
+        that gives an externally created file its owner.
+
+        Returns:
+            bool: True when the config records another mod.
         """
         table = AlasioKeyTable(self.config_name)
         mod_name = table.mod_get()
@@ -261,15 +284,21 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         if not mod_name:
             logger.info(f'Init config="{self.config_name}" as mod="{self.mod.name}"')
             table.mod_set(self.mod.name)
-            return
+            return False
         # wrong mod
         if mod_name != self.mod.name:
             logger.warning(f'Loading config="{self.config_name}" mod="{mod_name}" as mod="{self.mod.name}", '
-                           f'maybe wrong config?')
+                           f'maybe wrong config? Config data repair is skipped for it.')
+            return True
+        return False
 
     def init_task(self, task=None):
         """
         Load the config of the current task
+
+        Binding only reads: it never repairs. The worker scheduler asks for the
+        repair of the stored rows explicitly, see request_repair(), so a config
+        constructed directly by a test or a dev tool does not write.
 
         Args:
             task (str): Task to bind, None to keep the task of the config
@@ -318,6 +347,37 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
 
             # reset class specific cache
             cached_property.pop(self, 'bound')
+
+    def request_repair(self):
+        """
+        Repair the stored rows of this config beside the task that started
+
+        The worker scheduler calls this at the first task start of the
+        process: the task keeps the values it has already read, and the pass
+        writes them back in a background thread, so a task start never waits
+        for the database. The pass is requested explicitly because a directly
+        constructed config, in a test or a dev tool, must not write.
+
+        The pass and the worker that runs it are built on the first call, not
+        in the constructor: a config that never asks for a repair never holds
+        one. Later calls do nothing. A template config is read only and never
+        repairs. A config whose key table records another mod is not repaired
+        either: the models of this mod would write rows that belong to the
+        other one, so a wrong config stays as it is until it is loaded with
+        its own mod.
+        """
+        if self.is_template_config:
+            return
+        with self._lock:
+            if self._mod_mismatch:
+                # the check has already warned at load; repairing would turn
+                # a config of another mod into rows this mod would write
+                return
+            if self._repair is None:
+                self._repair = WorkerRepair(self.mod, self.config_name)
+            # release() clears the snapshot and takes the same lock, so the
+            # pass copies a complete table, see WorkerRepair.request()
+            self._repair.request(self._dict_row)
 
     def _cross_get_group(self, task, group):
         """

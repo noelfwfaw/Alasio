@@ -70,6 +70,40 @@ class ResizeObserverStub {
 // for unmount.
 let mounted: any[] = [];
 
+/**
+ * An IntersectionObserver that reports nothing on its own: a test hands the
+ * intersection of one element to it, the same as a scroll would.
+ */
+class VisibilityObserverStub {
+  /** The callback of every live observer, by observed element */
+  static callbacks = new Map<Element, (entries: any[]) => void>();
+  callback: (entries: any[]) => void;
+
+  constructor(callback: (entries: any[]) => void) {
+    this.callback = callback;
+  }
+
+  observe(target: Element) {
+    VisibilityObserverStub.callbacks.set(target, this.callback);
+  }
+
+  unobserve(target: Element) {
+    VisibilityObserverStub.callbacks.delete(target);
+  }
+
+  disconnect() {
+    for (const [target, callback] of VisibilityObserverStub.callbacks) {
+      if (callback === this.callback) VisibilityObserverStub.callbacks.delete(target);
+    }
+  }
+
+  /** Tell the observer of the element that it is on screen */
+  static intersect(target: Element) {
+    VisibilityObserverStub.callbacks.get(target)?.([{ target, isIntersecting: true }]);
+    VisibilityObserverStub.callbacks.delete(target);
+  }
+}
+
 /** The arg as the backend sends it (backend sets `layout: vert` itself). */
 function makeArg(overrides: Partial<ArgData> = {}): ArgData {
   return {
@@ -209,6 +243,34 @@ function footerButton(label: string): HTMLButtonElement {
   const button = [...dialog()!.querySelectorAll("button")].find((el) => el.textContent?.trim() === label);
   expect(button, `no "${label}" button in the dialog footer`).not.toBeNull();
   return button as HTMLButtonElement;
+}
+
+/**
+ * jsdom lays nothing out, so a scroll port reports no content and no scroll at
+ * all. This gives it a content height and records the scroll the editor makes,
+ * the same way the log viewer test fakes its viewport.
+ */
+function fakeScrollPort(element: HTMLElement, height: number, clientHeight = 100) {
+  const state = { top: 0 };
+  Object.defineProperties(element, {
+    scrollHeight: { get: () => height, configurable: true },
+    clientHeight: { get: () => clientHeight, configurable: true },
+    scrollTop: {
+      get: () => state.top,
+      set: (value: number) => (state.top = value),
+      configurable: true,
+    },
+  });
+  return state;
+}
+
+/** The scroll port of one column of the transfer dialog */
+function columnViewport(name: "selected" | "unused"): HTMLElement {
+  const port = column(name).querySelector<HTMLElement>(
+    '[data-slot="filter-order-list"] [data-slot="scroll-area-viewport"]',
+  );
+  expect(port, `no scroll port in the ${name} column`).not.toBeNull();
+  return port!;
 }
 
 async function openDialog(target: HTMLElement) {
@@ -370,6 +432,24 @@ describe("TestFilterOrderDialog", () => {
     expect(columnLabels("unused")).toEqual(["Fleet-3", "Fleet-4", "Call Submarine"]);
   });
 
+  it("fills the rows on the frame after the dialog opens", async () => {
+    // The click that opens the dialog must not wait for the whole list: the
+    // shell (title, column headings, footer) is painted first, the rows follow
+    // on the next frame
+    const { target } = await mountArg(makeArg());
+    editButtons(target)[0].click();
+    await flushEffects();
+
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain("Sortie order");
+    expect(selectedRows()).toHaveLength(0);
+    expect(columnLabels("unused")).toEqual([]);
+
+    await settle();
+    expect(columnLabels("selected")).toEqual(["Fleet-1", "Fleet-2", "Submarine"]);
+    expect(columnLabels("unused")).toEqual(["Fleet-3", "Fleet-4", "Call Submarine"]);
+  });
+
   it("removes an item to the unused column and adds it back at the end", async () => {
     const { target } = await mountArg(makeArg());
     await openDialog(target);
@@ -384,6 +464,19 @@ describe("TestFilterOrderDialog", () => {
     await settle();
     expect(columnLabels("selected")).toEqual(["Fleet-1", "Submarine", "Fleet-2"]);
     expect(columnLabels("unused")).toEqual(["Fleet-3", "Fleet-4", "Call Submarine"]);
+  });
+
+  it("scrolls the order to the end when a row is appended", async () => {
+    // A list longer than the dialog appends the row below the fold: the port
+    // has to follow, or the click reads as if it did nothing
+    const { target } = await mountArg(makeArg({ value: ["Fleet-1"] }));
+    await openDialog(target);
+
+    const port = fakeScrollPort(columnViewport("selected"), 900);
+    rowButton("unused", t.Input.FilterOrderAdd(), "Fleet-2").click();
+    await settle();
+
+    expect(port.top).toBe(900);
   });
 
   it("moves an item with the up / down buttons", async () => {
@@ -988,5 +1081,575 @@ describe("TestFilterOrderSecondary", () => {
     const style = dialog()!.getAttribute("style");
     expect(style).toContain("calc(50% + 0px)");
     expect(style).toContain("calc(100% - 32px)");
+  });
+});
+
+/** The decoder of the regex tests, in the javascript named group syntax */
+const REGEX_PATTERN = "(?<series>S[1-9])?-?(?<family>DR|PRY|agir|[BCDEGHQT])?-?(?<detail>\\d{3}|\\d\\.\\d|\\d\\d?)?";
+
+/** The arg of dt="filter-regex", the level tables are normalized by the backend */
+function makeRegexArg(overrides: Partial<ArgData> = {}): ArgData {
+  return makeArg({
+    arg: "Filter",
+    dt: "filter-regex",
+    value: ["S9-DR-0.5", "S9-E-315", "reset"],
+    option: undefined,
+    option_i18n: { S9: "Series 9" },
+    levels: [
+      { name: "series", option: [{ key: {}, option: ["S8", "S9"] }] },
+      {
+        name: "family",
+        option: [
+          { key: {}, option: ["B", "C", "D", "Q"] },
+          { key: { series: "S9" }, option: ["B", "C", "D", "Q", "agir"] },
+        ],
+      },
+      {
+        name: "detail",
+        option: [
+          { key: {}, option: ["0.5", "1", "2"] },
+          { key: { family: "Q" }, option: ["0.5", "1", "2", "4"] },
+          { key: { series: "S9", family: "E" }, option: ["2", "031", "315"] },
+        ],
+      },
+    ],
+    pattern: REGEX_PATTERN,
+    option_command: ["reset"],
+    ...overrides,
+  });
+}
+
+/** The single column of the regex editor */
+function regexColumn(): HTMLElement {
+  return dialog()!.querySelector<HTMLElement>('[data-slot="filter-regex-column"]')!;
+}
+
+/** The rows of the regex editor, in the order of the value */
+function regexRows(): HTMLElement[] {
+  return [...regexColumn().querySelectorAll<HTMLElement>('[data-slot="filter-item"]')];
+}
+
+/**
+ * The text of every regex row: the label of a command or of an unreadable item,
+ * read from the remove button, an editable row has the selects instead.
+ */
+function regexRowTexts(): string[] {
+  const prefix = `${t.Input.FilterOrderRemove()} `;
+  return regexRows().map((row) => {
+    const button = [...row.querySelectorAll<HTMLButtonElement>("button")].find((el) =>
+      el.getAttribute("aria-label")?.startsWith(prefix),
+    );
+    return button?.getAttribute("aria-label")?.slice(prefix.length) ?? "";
+  });
+}
+
+/** The constructor row at the end of the list */
+function regexComposer(): HTMLElement {
+  return regexColumn().querySelector<HTMLElement>('[data-slot="filter-regex-composer"]')!;
+}
+
+/** The scroll port of the regex editor, the constructor row must stay out of it */
+function regexScrollList(): HTMLElement {
+  return regexColumn().querySelector<HTMLElement>('[data-slot="filter-order-list"]')!;
+}
+
+/** The level select of one row, and of the constructor row */
+function regexTriggers(scope: HTMLElement): HTMLElement[] {
+  return [...scope.querySelectorAll<HTMLElement>('[data-slot="select-trigger"]')];
+}
+
+/** The output preview at the head of a row, and of the constructor row */
+function regexPreview(scope: HTMLElement): HTMLElement {
+  const preview = scope.querySelector<HTMLElement>('[data-slot="filter-regex-preview"]');
+  expect(preview, "no output preview in the row").not.toBeNull();
+  return preview!;
+}
+
+/** The placeholder boxes of the levels of a row that is not prepared yet */
+function regexLevelBoxes(scope: HTMLElement): HTMLElement[] {
+  return [...scope.querySelectorAll<HTMLElement>('[data-slot="filter-regex-level"]')];
+}
+
+/** The text of the preview of an unset item, set apart by its parentheses */
+function emptyPreviewText(): string {
+  return `(${t.Input.FilterOrderEmpty()})`;
+}
+
+/** The scroll port of the single column of the regex editor */
+function regexViewport(): HTMLElement {
+  const port = regexScrollList().querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+  expect(port, "no scroll port in the regex column").not.toBeNull();
+  return port!;
+}
+
+/** Open a level select and pick a value of its popup */
+async function pickLevel(trigger: HTMLElement, label: string) {
+  trigger.click();
+  await settle();
+  selectOption(label);
+  await settle();
+}
+
+/** The drag grip of one command chip, found through its aria-label */
+function commandGrip(command: string): HTMLElement {
+  const grip = commandChip(command).querySelector<HTMLElement>(`[aria-label^="${t.Input.FilterOrderDrag()}"]`);
+  expect(grip, `no grip for the command "${command}"`).not.toBeNull();
+  return grip!;
+}
+
+function composerButton(label: string): HTMLButtonElement {
+  const button = [...regexComposer().querySelectorAll("button")].find(
+    (el) => el.textContent?.trim() === label || el.getAttribute("aria-label") === label,
+  );
+  expect(button, `no "${label}" button in the constructor row`).not.toBeNull();
+  return button as HTMLButtonElement;
+}
+
+/** The chip of one declared command, in the command list below the constructor row */
+function commandChip(command: string): HTMLElement {
+  const chip = [...regexComposer().querySelectorAll<HTMLElement>('[data-slot="filter-command"]')].find(
+    (el) => el.querySelector('[data-slot="filter-command-label"]')?.textContent?.trim() === command,
+  );
+  expect(chip, `no chip for the command "${command}"`).not.toBeNull();
+  return chip!;
+}
+
+/** The add button of a command chip, its aria-label carries the command */
+function commandAddButton(command: string): HTMLButtonElement {
+  const chip = commandChip(command);
+  const button = [...chip.querySelectorAll("button")].find((el) =>
+    el.getAttribute("aria-label")?.endsWith(` ${command}`),
+  );
+  expect(button, `no add button for the command "${command}"`).not.toBeNull();
+  return button as HTMLButtonElement;
+}
+
+describe("TestFilterRegex", () => {
+  it("shows the decoded levels as pills", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: ["S9-DR-0.5", "0.5", "reset"] }));
+
+    expect(pillText(target)).toEqual(["Series 9-DR-0.5", "0.5", "reset"]);
+  });
+
+  it("marks only the item the pattern can not read", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: ["S9-E-315", "S9-X-1", "reset"] }));
+
+    expect(pillMarks(target, `[role="img"][aria-label="${t.Input.FilterOrderInvalid()}"]`)).toEqual([
+      false,
+      true,
+      false,
+    ]);
+  });
+
+  it("opens a single column editor with a constructor row", async () => {
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    expect(regexRowTexts()).toEqual(["Series 9-DR-0.5", "Series 9-E-315", "reset"]);
+    // A readable row is its own editor: one select per level
+    expect(regexTriggers(regexRows()[0])).toHaveLength(3);
+    // A command carries no level, so it is a plain label
+    expect(regexTriggers(regexRows()[2])).toHaveLength(0);
+    // The constructor row edits every level as well
+    expect(regexTriggers(regexComposer())).toHaveLength(3);
+  });
+
+  it("previews the stored item at the head of every row, as wide as a level", async () => {
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    // The raw string a save would write, also for the row of a command that has
+    // no level to edit, and the placeholder of the constructor row before
+    // anything is picked
+    expect(regexRows().map((row) => regexPreview(row).textContent?.trim())).toEqual(["S9-DR-0.5", "S9-E-315", "reset"]);
+    expect(regexPreview(regexComposer()).textContent?.trim()).toBe(emptyPreviewText());
+    expect(regexPreview(regexComposer()).getAttribute("data-empty")).toBe("true");
+
+    // The preview and every level select take one column each
+    for (const row of [...regexRows(), regexComposer()]) {
+      expect(regexPreview(row).className).toContain("flex-1");
+      for (const trigger of regexTriggers(row)) expect(trigger.className).toContain("flex-1");
+    }
+
+    // The preview sits between the grip and the selects
+    const row = regexRows()[0];
+    const grip = row.querySelector(`[aria-label^="${t.Input.FilterOrderDrag()}"]`)!;
+    const preview = regexPreview(row);
+    expect(grip.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(preview.compareDocumentPosition(regexTriggers(row)[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("aligns the constructor row with the rows of the list", async () => {
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    // The rows scroll inside an inset content, the constructor row sits outside
+    // that port and has to keep the same inset, or its border sticks out on the
+    // right of the borders above it
+    expect(regexComposer().className).toContain("p-0.5");
+    expect(regexComposer().className).toContain("pr-2.5");
+
+    // A row ends with the diamond of the up / down buttons and the remove
+    // button, the constructor row carries a reset and an add: the reset takes
+    // the width of the diamond and the add that of the remove button, so the
+    // levels of the constructor end where the levels of the rows end
+    const add = composerButton(t.Input.FilterOrderAdd());
+    const cluster = add.parentElement!;
+    expect(cluster.className).toContain("flex items-center");
+    expect(cluster.children).toHaveLength(2);
+    const clear = cluster.children[0] as HTMLElement;
+    expect(clear.getAttribute("aria-label")).toBe(t.Input.FilterOrderClear());
+    expect(clear.className).toContain("w-4");
+    expect(cluster.children[1]).toBe(add);
+  });
+
+  it("keeps the grip of the constructor row from dragging an empty row", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: [], option_i18n: {} }));
+    await openDialog(target);
+
+    const grip = regexComposer().querySelector<HTMLElement>(`[aria-label="${t.Input.FilterOrderDrag()}"]`)!;
+    // An empty row inserts nothing, so it must not start a drag at all
+    expect(grip.getAttribute("aria-disabled")).toBe("true");
+    expect(grip.getAttribute("tabindex")).toBe("-1");
+    expect(grip.className).toContain("cursor-not-allowed");
+    expect(grip.className).not.toContain("cursor-grab");
+
+    await pickLevel(regexTriggers(regexComposer())[0], "S9");
+
+    // Once it describes an item, the row drags into the list as usual
+    expect(grip.getAttribute("aria-disabled")).toBe("false");
+    expect(grip.getAttribute("tabindex")).toBe("0");
+    expect(grip.className).toContain("cursor-grab");
+  });
+
+  it("keeps the reset and the add of the constructor row dead while it is unset", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: [], option_i18n: {} }));
+    await openDialog(target);
+
+    // An unset row has nothing to clear and nothing to add: hovering either
+    // button must neither paint the ghost hover of a live button nor drop the
+    // cursor. The base class takes the pointer events away from a disabled
+    // button, which also drops its cursor, so both are pinned back here
+    for (const button of [composerButton(t.Input.FilterOrderClear()), composerButton(t.Input.FilterOrderAdd())]) {
+      expect(button.disabled).toBe(true);
+      expect(button.className).toContain("disabled:pointer-events-auto");
+      expect(button.className).toContain("disabled:cursor-not-allowed");
+      expect(button.className).toContain("disabled:hover:bg-transparent");
+      expect(button.className).toContain("disabled:hover:text-current");
+    }
+
+    await pickLevel(regexTriggers(regexComposer())[0], "S9");
+
+    // A described row can act, so both buttons come alive (the disabled look
+    // stays in the class list, it only applies while the button is disabled)
+    for (const button of [composerButton(t.Input.FilterOrderClear()), composerButton(t.Input.FilterOrderAdd())]) {
+      expect(button.disabled).toBe(false);
+    }
+  });
+
+  it("clears the level selection of the constructor row", async () => {
+    const { target, arg } = await mountArg(makeRegexArg({ value: [], option_i18n: {} }));
+    await openDialog(target);
+
+    const clear = composerButton(t.Input.FilterOrderClear());
+    // Nothing is selected yet, there is nothing to clear
+    expect(clear.disabled).toBe(true);
+    expect(composerButton(t.Input.FilterOrderAdd()).disabled).toBe(true);
+
+    await pickLevel(regexTriggers(regexComposer())[0], "S9");
+    expect(regexPreview(regexComposer()).textContent?.trim()).toBe("S9");
+    expect(clear.disabled).toBe(false);
+
+    clear.click();
+    await settle();
+
+    // Every level is back to "any", the preview back to the placeholder, and
+    // the row adds nothing
+    expect(regexPreview(regexComposer()).textContent?.trim()).toBe(emptyPreviewText());
+    for (const trigger of regexTriggers(regexComposer()))
+      expect(trigger.textContent).toContain(t.Input.FilterOrderAny());
+    expect(clear.disabled).toBe(true);
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual([]);
+  });
+
+  it("heads the add area and keeps no selected heading on the single column", async () => {
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    // The list is one column, a "selected" heading would suggest a second one
+    expect(regexColumn().textContent).not.toContain(t.Input.FilterOrderSelected());
+    // The row that adds a predicate has its own heading, it is not the last row
+    const add = regexColumn().querySelector<HTMLElement>('[data-slot="filter-regex-add"]')!;
+    expect(add.textContent).toContain(t.Input.FilterOrderAddFilter());
+    expect(add.contains(regexComposer())).toBe(true);
+  });
+
+  it("keeps the constructor row out of the scrolling list", async () => {
+    // A long order must not hide the one row the user always needs
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    expect(regexScrollList().contains(regexComposer())).toBe(false);
+    expect(regexScrollList().contains(regexRows()[0])).toBe(true);
+  });
+
+  it("fills the list on the frame after the dialog opens", async () => {
+    // The click that opens the dialog must not wait for the whole list: the
+    // shell is painted first, the rows follow on the next frame
+    const { target } = await mountArg(makeRegexArg());
+    editButtons(target)[0].click();
+    await flushEffects();
+
+    expect(dialog()).not.toBeNull();
+    expect(regexRows()).toHaveLength(0);
+
+    await settle();
+    expect(regexRows()).toHaveLength(3);
+  });
+
+  it("builds the editor of a row when it comes to the screen", async () => {
+    // The rows of a long filter mount as the boxes of their level values, the
+    // selects of a row are built when it is scrolled into view
+    vi.stubGlobal("IntersectionObserver", VisibilityObserverStub);
+    try {
+      const value = Array.from({ length: 20 }, (_, index) => (index % 2 === 0 ? "Q-1" : "0.5"));
+      const { target } = await mountArg(makeRegexArg({ value, option_i18n: {} }));
+      await openDialog(target);
+
+      // The first rows are prepared with the dialog
+      expect(regexTriggers(regexRows()[0])).toHaveLength(3);
+      // The far rows are placeholder boxes until they are scrolled to
+      expect(regexTriggers(regexRows()[19])).toHaveLength(0);
+      expect(regexLevelBoxes(regexRows()[19])).toHaveLength(3);
+
+      VisibilityObserverStub.intersect(regexRows()[19]);
+      await settle();
+
+      expect(regexTriggers(regexRows()[19])).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads the level values in the place of the selects, not as a copy of the preview", async () => {
+    // A row below the eager rows is painted for a frame before its selects
+    // exist. A single plain label of the whole item starts with the same text
+    // the preview shows, so that frame would read as a duplicated row; the box
+    // of every level takes the place and the width of its select instead.
+    vi.stubGlobal("IntersectionObserver", VisibilityObserverStub);
+    try {
+      const value = Array.from({ length: 20 }, (_, index) => (index % 2 === 0 ? "Q-1" : "0.5"));
+      const { target } = await mountArg(makeRegexArg({ value }));
+      await openDialog(target);
+
+      const row = regexRows()[19];
+      expect(regexPreview(row).textContent?.trim()).toBe("0.5");
+
+      // One box per level, in the declared order: the first two levels are
+      // "any" (the item sets no value for them), the last one is the detail
+      const boxes = regexLevelBoxes(row);
+      expect(boxes.map((box) => box.textContent?.trim())).toEqual([
+        t.Input.FilterOrderAny(),
+        t.Input.FilterOrderAny(),
+        "0.5",
+      ]);
+      // The box of a select takes the same column: every column class of a
+      // hydrated trigger is on the placeholder too, so the swap moves nothing
+      // (the trigger marks its height important, the token is the same)
+      const triggerClasses = regexTriggers(regexRows()[0])[0]
+        .className.split(/\s+/)
+        .map((name) => name.replace(/!$/, ""));
+      for (const box of boxes) {
+        const boxClasses = box.className.split(/\s+/);
+        for (const shared of ["h-6", "min-w-0", "flex-1", "items-center", "rounded-md", "bg-accent"]) {
+          expect(triggerClasses).toContain(shared);
+          expect(boxClasses).toContain(shared);
+        }
+      }
+
+      VisibilityObserverStub.intersect(row);
+      await settle();
+
+      // The selects read the same values in the same order
+      expect(regexTriggers(row).map((trigger) => trigger.textContent?.trim())).toEqual([
+        t.Input.FilterOrderAny(),
+        t.Input.FilterOrderAny(),
+        "0.5",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("frames every row with the position, the grip and the row buttons", async () => {
+    // The frame of a row (index, grip, up / down, remove) is FilterItem, shared
+    // by the rows; only the middle of the row is the editor of this datatype
+    const { target } = await mountArg(makeRegexArg({ option_i18n: {} }));
+    await openDialog(target);
+
+    const rows = regexRows();
+    expect(rows.map((row) => row.querySelector("span")!.textContent)).toEqual(["#1", "#2", "#3"]);
+    expect(rows[1].querySelector(`[aria-label^="${t.Input.FilterOrderDrag()}"]`)).not.toBeNull();
+    // The first row can not move up, the last one can not move down
+    const up = rows[0].querySelector<HTMLButtonElement>(`[aria-label^="${t.Input.FilterOrderMoveUp()}"]`)!;
+    const down = rows[2].querySelector<HTMLButtonElement>(`[aria-label^="${t.Input.FilterOrderMoveDown()}"]`)!;
+    expect(up.disabled).toBe(true);
+    expect(down.disabled).toBe(true);
+    expect(rows[0].querySelector(`[aria-label^="${t.Input.FilterOrderRemove()}"]`)).not.toBeNull();
+  });
+
+  it("edits a level in place and saves the new item", async () => {
+    const { target, arg, handleEdit } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    // The second select of the first row is its family
+    await pickLevel(regexTriggers(regexRows()[0])[1], "Q");
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual(["S9-Q-0.5", "S9-E-315", "reset"]);
+    expect(handleEdit).toHaveBeenCalledTimes(1);
+  });
+
+  it("adds the item described by the constructor row", async () => {
+    const { target, arg } = await mountArg(makeRegexArg({ value: [], option_i18n: {} }));
+    await openDialog(target);
+
+    await pickLevel(regexTriggers(regexComposer())[0], "S9");
+    await pickLevel(regexTriggers(regexComposer())[2], "1");
+    expect(regexComposer().textContent).toContain("S9-1");
+    composerButton(t.Input.FilterOrderAdd()).click();
+    await settle();
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual(["S9-1"]);
+  });
+
+  it("scrolls the list to the end when the constructor appends a predicate", async () => {
+    // The constructor always appends, and a filter longer than the dialog would
+    // put the new row out of sight right after the user asked for it
+    const { target } = await mountArg(makeRegexArg({ value: [], option_i18n: {} }));
+    await openDialog(target);
+
+    const port = fakeScrollPort(regexViewport(), 640);
+    await pickLevel(regexTriggers(regexComposer())[0], "S9");
+    composerButton(t.Input.FilterOrderAdd()).click();
+    await settle();
+
+    expect(port.top).toBe(640);
+  });
+
+  it("offers every command as a chip with a grip and an add button", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: [] }));
+    await openDialog(target);
+
+    const chip = commandChip("reset");
+    expect(chip.querySelector(`[aria-label^="${t.Input.FilterOrderDrag()}"]`)).not.toBeNull();
+    expect(commandAddButton("reset").disabled).toBe(false);
+    expect(chip.getAttribute("data-used")).toBe("false");
+  });
+
+  it("appends the row of a command and marks the chip as used", async () => {
+    const { target, arg } = await mountArg(makeRegexArg({ value: [] }));
+    await openDialog(target);
+
+    commandAddButton("reset").click();
+    await settle();
+
+    // A command is an entry of its own: the chip stays, its button becomes the
+    // check mark and is disabled, and the chip is dimmed
+    expect(regexRowTexts()).toEqual(["reset"]);
+    const chip = commandChip("reset");
+    expect(chip.getAttribute("data-used")).toBe("true");
+    const button = commandAddButton("reset");
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute("aria-label")).toBe(`${t.Input.FilterOrderAdded()} reset`);
+
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual(["reset"]);
+  });
+
+  it("shows the command of the value as used", async () => {
+    const { target } = await mountArg(makeRegexArg());
+    await openDialog(target);
+
+    expect(commandChip("reset").getAttribute("data-used")).toBe("true");
+    expect(commandAddButton("reset").disabled).toBe(true);
+  });
+
+  it("refuses to start a drag on a used command", async () => {
+    // The command is already in the list, so the drop handler refuses it: a drag
+    // that still starts would only draw the drop line of the list and insert
+    // nothing, so the grip itself is disabled
+    const { target } = await mountArg(makeRegexArg({ option_command: ["reset", "shortest"] }));
+    await openDialog(target);
+
+    const used = commandGrip("reset");
+    expect(used.getAttribute("aria-disabled")).toBe("true");
+    expect(used.getAttribute("tabindex")).toBe("-1");
+    expect(used.className).toContain("cursor-not-allowed");
+    expect(used.className).not.toContain("cursor-grab");
+
+    // An unused command keeps its grip
+    const unused = commandGrip("shortest");
+    expect(unused.getAttribute("aria-disabled")).toBe("false");
+    expect(unused.getAttribute("tabindex")).toBe("0");
+    expect(unused.className).toContain("cursor-grab");
+
+    // Appending a command into the draft takes its grip as well
+    commandAddButton("shortest").click();
+    await settle();
+    expect(commandGrip("shortest").getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("bounds the command list to three lines that scroll", async () => {
+    // A filter may declare a dozen commands, the add area must not push the
+    // list out of the dialog
+    const commands = Array.from({ length: 12 }, (_, index) => `cmd${index}`);
+    const { target } = await mountArg(
+      makeRegexArg({
+        value: [],
+        option_command: commands,
+        pattern: REGEX_PATTERN,
+        option_i18n: {},
+      }),
+    );
+    await openDialog(target);
+
+    const list = regexComposer().querySelector<HTMLElement>('[data-slot="filter-commands"]')!;
+    const port = list.closest<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    expect(port, "the command list does not scroll in a ScrollArea").not.toBeNull();
+    expect(port!.className).toContain("max-h-20");
+    expect(list.querySelectorAll('[data-slot="filter-command"]')).toHaveLength(12);
+  });
+
+  it("blocks saving a repeated item", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: ["S9-E-315", "S9-E-315"], option_i18n: {} }));
+    await openDialog(target);
+
+    expect(footerButton(t.Input.Save()).disabled).toBe(true);
+    deleteOf(regexRows()[1], "S9-E-315").click();
+    await settle();
+
+    expect(footerButton(t.Input.Save()).disabled).toBe(false);
+  });
+
+  it("blocks saving an item the pattern can not read, and removing it unblocks", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: ["S9-X-1", "S9-E-315"] }));
+    await openDialog(target);
+
+    expect(regexTriggers(regexRows()[0])).toHaveLength(0);
+    expect(regexRows()[0].querySelector(`[aria-label="${t.Input.FilterOrderInvalid()}"]`)).not.toBeNull();
+    expect(footerButton(t.Input.Save()).disabled).toBe(true);
+    deleteOf(regexRows()[0], "S9-X-1").click();
+    await settle();
+
+    expect(footerButton(t.Input.Save()).disabled).toBe(false);
   });
 });

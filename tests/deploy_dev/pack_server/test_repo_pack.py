@@ -29,7 +29,7 @@ from alasio.deploy.pack.packdep import PACKDEP_PATH
 from alasio.deploy.pack.server_file import LatestInfo
 from alasio.deploy_dev.pack.encode_packdep import encode_packdep
 from alasio.deploy_dev.pack.pack_full import PackFull
-from alasio.deploy_dev.pack_server import repo_base, repo_pack
+from alasio.deploy_dev.pack_server import cleanup, repo_pack
 from alasio.deploy_dev.pack_server.gate import RunDirError, check_run_dir
 from alasio.deploy_dev.pack_server.model import ConfigError, LookbackConfig, PackRepoModel, RepoConfig
 from alasio.deploy_dev.pack_server.repo import Repo
@@ -144,7 +144,7 @@ class PackFlow:
     def commit(self):
         """Publish the version and clean the workspace up."""
         self.latest.run()
-        self.base.cleanup()
+        self.base.cleanup.run()
 
     @property
     def repo_folder(self):
@@ -513,12 +513,37 @@ INFO | Packs of "Author_Repo_master" generated, latest=c3
         # the step hands the info out, repo_manifest names the version with it
         assert gen.latest.info == info
 
+    def test_latest_record_values(self, fs, run_dir):
+        """The record names the version, its checksum and the bytes it writes."""
+        gen = PackFlow(make_repo(VERSIONS))
+        gen.run()
+
+        latest = gen.latest
+        assert latest.version == 'c3'
+        assert latest.data == b'c3' + bytes.fromhex(latest.checksum)
+        assert RepoLatest.parse_data(latest.data) == latest.info
+
+    def test_latest_record_matches_a_copy(self, fs, run_dir):
+        """A copy of the barrier is compared by its values, not by its bytes."""
+        gen = PackFlow(make_repo(VERSIONS))
+        gen.run()
+        latest = gen.latest
+
+        assert latest.barrier_matches(latest.data)
+        assert not latest.barrier_matches(b'c2' + bytes.fromhex(latest.checksum))
+        assert not latest.barrier_matches(b'c3' + b'\x00' * 20)
+        # a file that cannot be read as a barrier is not this one
+        assert not latest.barrier_matches(b'c3')
+        assert not latest.barrier_matches(b'')
+
     def test_run_without_pack_fails(self, fs, run_dir):
         """The barrier is not written from packs that were not generated."""
         gen = PackFlow(make_repo(VERSIONS))
         with pytest.raises(RuntimeError, match='RepoPack.run\\(\\) must be called'):
             gen.latest.run()
-        assert gen.latest.info is None
+        # a record whose packs were not built has no values to hand out either
+        with pytest.raises(RuntimeError, match='RepoPack.run\\(\\) must be called'):
+            gen.latest.info
 
     def test_commit_requires_run(self, fs, run_dir):
         """commit() before run() cannot publish a stale or partial version."""
@@ -586,10 +611,30 @@ INFO | Packs of "Author_Repo_master" generated, latest=c3
         def fail(folder):
             return False
 
-        monkeypatch.setattr(repo_base, 'folder_rmtree_empty', fail)
+        monkeypatch.setattr(cleanup, 'folder_rmtree_empty', fail)
         with logger.mock_capture_writer() as capture:
             generate(repo)
-        assert f'WARNING | Failed to remove stale folder "{stale}"\n' in capture.concat()
+        # the report of the version, then the one folder the filesystem refuses
+        # to remove: the run keeps publishing and leaves it to the next run
+        packs = join_path(run_dir, PACK_ROOT)
+        assert capture.concat() == f"""\
+INFO | Generating packs of "Author_Repo_master": 4 versions, latest=c4
+INFO | Writing full pack: "{join_path(packs, 'c4', 'full.pack')}"
+INFO | [1/3] Packing update pack from c3
+INFO | Writing update pack: c3 -> c4, "{join_path(packs, 'c4', 'update_c3.pack')}"
+INFO | [2/3] Packing update pack from c2
+INFO | Writing update pack: c2 -> c4, "{join_path(packs, 'c4', 'update_c2.pack')}"
+INFO | [3/3] Packing update pack from c1
+INFO | Writing update pack: c1 -> c4, "{join_path(packs, 'c4', 'update_c1.pack')}"
+INFO | Packs of "Author_Repo_master" generated, latest=c4
+INFO | Writing latest info: version=c4, "{join_path(packs, 'latest.pack')}"
+INFO |   DELETE 1/4  779.00B packrepo/c3/full.pack
+INFO |   DELETE 2/4  774.00B packrepo/c3/update_c1.pack
+INFO |   DELETE 3/4  729.00B packrepo/c3/update_c2.pack
+INFO |   DELETE 4/4          packrepo/c3  folder
+WARNING | Failed to remove stale folder "packrepo/c3"
+INFO | Cleaned up "Author_Repo_master": 5 files kept, 3 removed, 1 left to the next run
+"""
         # the new version is published, the stale folder is left to the next run
         assert join_path(run_dir, PACK_ROOT, 'c4', 'full.pack').isfile()
         assert stale.isdir()
@@ -616,6 +661,92 @@ INFO | Packs of "Author_Repo_master" generated, latest=c3
         # the clients are not switched to the partial version
         assert file_read_bytes(join_path(run_dir, PACK_ROOT, 'latest.pack')) == before
         assert join_path(run_dir, PACK_ROOT, 'c3', 'full.pack').isfile()
+
+
+class TestPlan:
+    """The report of a run: every pack of the version, kept or to be written."""
+
+    def test_a_cold_version(self, fs, run_dir):
+        """A version with nothing on the disk is planned as written, one line a pack."""
+        base = RepoBase(make_repo(VERSIONS), CONFIG)
+        out = RepoPack(base, FakeDepGen({}))
+
+        with logger.mock_capture_writer() as capture:
+            kept, missing = out.plan()
+
+        files = [
+            out.full_pack_file,
+            out.version_folder.joinpath('update_c2.pack'),
+            out.version_folder.joinpath('update_c1.pack'),
+        ]
+        assert kept == []
+        assert missing == [str(file) for file in files]
+        assert capture.concat() == f"""\
+INFO | Plan of the packs of "Author_Repo_master": 3 versions, latest=c3
+INFO | Would write full pack: "{files[0]}"
+INFO | [1/2] Would pack update pack from c2
+INFO | Would write update pack: c2 -> c3, "{files[1]}"
+INFO | [2/2] Would pack update pack from c1
+INFO | Would write update pack: c1 -> c3, "{files[2]}"
+INFO | Plan of the packs of "Author_Repo_master": 0 kept, 3 to write
+"""
+        assert base.cleanup.touched() == set()
+
+    def test_a_warm_version(self, fs, run_dir):
+        """A pack of the run before is planned as kept, with the check a run makes."""
+        base = RepoBase(make_repo(VERSIONS), CONFIG)
+        out = RepoPack(base, FakeDepGen({}))
+        out.run()
+        files = [
+            out.full_pack_file,
+            out.version_folder.joinpath('update_c2.pack'),
+            out.version_folder.joinpath('update_c1.pack'),
+        ]
+
+        with logger.mock_capture_writer() as capture:
+            kept, missing = out.plan()
+
+        assert kept == [str(file) for file in files]
+        assert missing == []
+        assert capture.concat() == f"""\
+INFO | Plan of the packs of "Author_Repo_master": 3 versions, latest=c3
+INFO | Full pack exists, skipped: "{files[0]}"
+INFO | [1/2] Update pack exists, skipped: "{files[1]}"
+INFO | [2/2] Update pack exists, skipped: "{files[2]}"
+INFO | Plan of the packs of "Author_Repo_master": 3 kept, 0 to write
+"""
+
+    def test_a_pending_dependency_channel(self, fs, run_dir):
+        """A channel without a target pack makes every pack of the version written.
+
+        The packdep record of the version is written from the packs the run
+        builds, so a channel the run has to build means the record is not known
+        yet and every pack that carries it is written again.
+        """
+        base = RepoBase(make_repo(VERSIONS), CONFIG)
+        out = RepoPack(base, FakeDepGen({}))
+        out.run()
+        files = [
+            out.full_pack_file,
+            out.version_folder.joinpath('update_c2.pack'),
+            out.version_folder.joinpath('update_c1.pack'),
+        ]
+
+        with logger.mock_capture_writer() as capture:
+            kept, missing = out.plan(pending=['httpx'])
+
+        assert kept == []
+        assert missing == [str(file) for file in files]
+        assert capture.concat() == f"""\
+INFO | Plan of the packs of "Author_Repo_master": 3 versions, latest=c3
+INFO | The dependency snapshot is not final, the channels httpx have no target full pack on the disk: every pack of the version is planned as written
+INFO | Would write full pack: "{files[0]}"
+INFO | [1/2] Would pack update pack from c2
+INFO | Would write update pack: c2 -> c3, "{files[1]}"
+INFO | [2/2] Would pack update pack from c1
+INFO | Would write update pack: c1 -> c3, "{files[2]}"
+INFO | Plan of the packs of "Author_Repo_master": 0 kept, 3 to write
+"""
 
 
 class TestExistingPacks:

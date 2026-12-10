@@ -9,11 +9,13 @@ the reader refuses an empty one and the users do not check them again.
 """
 import msgspec
 import pytest
+from msgspecerror import ErrorType
 
 from alasio.deploy_dev.pack_server import model
 from alasio.deploy_dev.pack_server.gate import RunDirError, check_run_dir
 from alasio.deploy_dev.pack_server.model import (
-    ConfigError, EnvConfig, LookbackConfig, PackRepoConfig, PackRepoModel, RepoConfig
+    STEP_GENERATE, STEP_UPLOAD, STEPS, ConfigError, EnvConfig, LookbackConfig, PackRepoConfig, PackRepoModel,
+    RepoConfig, RunSteps
 )
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import ANY_KEY, build_help_map
@@ -286,11 +288,18 @@ Lookback:
 """)
         with logger.mock_capture_writer() as capture:
             config = PackRepoConfig(FILE)
+        assert len(config.errors) == 1
+        # the line carries the error as the installed msgspecerror reports it: a
+        # newer version adds the located value and the resolution flags to it
+        error, = config.errors
         assert capture.concat() == f"""\
-WARNING | Invalid pack config value: ErrorInfo(msg="Invalid enum value 'parent-1' - at `$.Lookback.Parent`", type=<ErrorType.INVALID_ENUM_VALUE>, loc=('Lookback', 'Parent'), ctx=ErrorCtx()), file={run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
+WARNING | Invalid pack config value: {error}, file={run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
 INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
 """
-        assert len(config.errors) == 1
+        # the fields every version of the library reports
+        assert error.msg == "Invalid enum value 'parent-1' - at `$.Lookback.Parent`"
+        assert error.type is ErrorType.INVALID_ENUM_VALUE
+        assert error.loc == ('Lookback', 'Parent')
         assert config.data.Lookback.Parent == 'parent-all'
 
     def test_read_valid_file_keeps_content(self, fs, run_dir):
@@ -442,12 +451,19 @@ Lookback:
 """)
         with logger.mock_capture_writer() as capture:
             config = PackRepoConfig(FILE)
+        assert len(config.errors) == 1
         # the error is logged with the file name, the file is named by the caller
+        error, = config.errors
         assert capture.concat() == f"""\
-WARNING | Invalid pack config value: ErrorInfo(msg='Expected `int`, got `str` - at `$.Lookback.MaxCommitDay`', type=<ErrorType.TYPE_MISMATCH>, loc=('Lookback', 'MaxCommitDay'), ctx=ErrorCtx(expected='int', got='str')), file={run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
+WARNING | Invalid pack config value: {error}, file={run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
 INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
 """
-        assert len(config.errors) == 1
+        # the fields every version of the library reports
+        assert error.msg == 'Expected `int`, got `str` - at `$.Lookback.MaxCommitDay`'
+        assert error.type is ErrorType.TYPE_MISMATCH
+        assert error.loc == ('Lookback', 'MaxCommitDay')
+        assert error.ctx.expected == 'int'
+        assert error.ctx.got == 'str'
         assert config.data.Lookback.MaxCommitDay == 90
         # the file is written back with the default value
         expected = PackRepoModel(Repo=RepoConfig(
@@ -455,20 +471,22 @@ INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
             Author='LmeSzinc', Repo='AzurLaneAutoScript', Branch='master'))
         assert read_config(config.file) == msgspec.to_builtins(expected)
 
-    def test_invalid_yaml_is_repaired(self, fs, run_dir):
-        """A file that is not valid yaml is replaced by the model defaults, then the empty config is refused."""
-        fs.create_file(config_file(run_dir), contents='Lookback: [unclosed\n')
+    def test_invalid_yaml_is_not_repaired(self, fs, run_dir):
+        """A file that is not valid yaml is refused as it is, the file is not written back.
+
+        The Type of a file is read from the raw yaml, so a file that cannot be
+        parsed cannot be classified: writing the defaults of one model over it
+        could destroy the values of the other server.
+        """
+        content = 'Lookback: [unclosed\n'
+        fs.create_file(config_file(run_dir), contents=content)
         with logger.mock_capture_writer() as capture:
-            with pytest.raises(ConfigError, match='Empty Author'):
+            with pytest.raises(ConfigError, match='not readable yaml'):
                 PackRepoConfig(FILE)
-        assert capture.concat() == f"""\
-WARNING | Invalid pack config value: while parsing a flow sequence
-  in "<byte string>", line 1, column 11
-did not find expected ',' or ']'
-  in "<byte string>", line 2, column 1, file={run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
-INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
-"""
-        assert read_config(config_file(run_dir)) == msgspec.to_builtins(PackRepoModel())
+        # nothing is logged and nothing is written: the operator fixes the file
+        assert capture.concat() == ''
+        with open(config_file(run_dir), encoding='utf-8') as f:
+            assert f.read() == content
 
     @pytest.mark.parametrize('proxy', [
         'http://127.0.0.1:7890',
@@ -569,3 +587,206 @@ Repo:
         monkeypatch.setattr(model, 'check_run_dir', check_run_dir.__wrapped__)
         with pytest.raises(RunDirError):
             PackRepoConfig(FILE)
+
+
+PACK_CONTENT = """\
+Type: pack
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+"""
+
+GIT_CONTENT = """\
+Type: git
+Repo:
+  Remote: https://github.com/LmeSzinc/StarRailCopilot
+  Author: LmeSzinc
+  Repo: StarRailCopilot
+  Branch: master
+"""
+
+
+def read_text(file):
+    """
+    Read a file of the fake filesystem as text.
+
+    Args:
+        file (str): Path of the file
+
+    Returns:
+        str: Content of the file
+    """
+    with open(file, encoding='utf-8') as f:
+        return f.read()
+
+
+class TestRunSteps:
+    """Which steps a call runs, which it plans, which it leaves out."""
+
+    def test_no_argument_runs_both_steps(self):
+        """The plain run is the whole flow."""
+        steps = RunSteps()
+
+        assert [steps.runs(step) for step in STEPS] == [True, True]
+        assert [steps.plans(step) for step in STEPS] == [False, False]
+        assert [steps.skips(step) for step in STEPS] == [False, False]
+
+    @pytest.mark.parametrize('action, runs', [
+        (STEP_GENERATE, [True, False]),
+        (STEP_UPLOAD, [False, True]),
+    ])
+    def test_an_action_runs_one_step(self, action, runs):
+        """--action runs the step it names and leaves the other one out."""
+        steps = RunSteps(action=action)
+
+        assert [steps.runs(step) for step in STEPS] == runs
+        assert [steps.plans(step) for step in STEPS] == [False, False]
+        assert [steps.skips(step) for step in STEPS] == [not run for run in runs]
+
+    @pytest.mark.parametrize('dry_run, plans', [
+        (STEP_GENERATE, [True, False]),
+        (STEP_UPLOAD, [False, True]),
+    ])
+    def test_a_dry_run_plans_one_step(self, dry_run, plans):
+        """--dry-run plans the step it names, and runs none of them.
+
+        There is no plan of both steps: the upload reads the workspace the disk
+        holds, and a planned generation is a workspace that does not exist yet.
+        """
+        steps = RunSteps(dry_run=dry_run)
+
+        assert [steps.runs(step) for step in STEPS] == [False, False]
+        assert [steps.plans(step) for step in STEPS] == plans
+        assert [steps.skips(step) for step in STEPS] == [not plan for plan in plans]
+
+    def test_a_plan_names_one_step(self):
+        """A plan that names no step, or both, is not a state a run can have."""
+        for dry_run in ('all', 'both', 'generate,upload'):
+            with pytest.raises(ValueError, match='Unknown dry run'):
+                RunSteps(dry_run=dry_run)
+
+    def test_an_action_and_a_dry_run_are_exclusive(self):
+        """A call either runs a step or plans one."""
+        with pytest.raises(ValueError, match='one run does one of the two'):
+            RunSteps(action=STEP_GENERATE, dry_run=STEP_GENERATE)
+
+    @pytest.mark.parametrize('field, value', [
+        ('action', 'publish'),
+        ('action', 'all'),
+        ('dry_run', 'publish'),
+        ('dry_run', 'run'),
+    ])
+    def test_an_unknown_value(self, field, value):
+        """A value outside the steps is a mistake of the caller."""
+        with pytest.raises(ValueError, match='Unknown'):
+            RunSteps(**{field: value})
+
+    def test_the_two_values_are_equal_when_they_name_the_same_work(self):
+        """The CLI compares parsed values, so equality is on the two fields."""
+        assert RunSteps() == RunSteps(action='', dry_run='')
+        assert RunSteps(action=STEP_GENERATE) == RunSteps(action=STEP_GENERATE)
+        assert RunSteps(action=STEP_GENERATE) != RunSteps(action=STEP_UPLOAD)
+        assert RunSteps() != 'run'
+
+
+class TestConfigType:
+    """The Type field: which server owns a config file, read before any model."""
+
+    def test_the_runtime_values_match_the_literal(self):
+        """The tuple the readers accept is the Literal the models declare."""
+        from typing import get_args
+
+        assert model.CONFIG_TYPES == get_args(model.ConfigType)
+        assert model.CONFIG_TYPES == (PackRepoConfig.TYPE, 'git')
+
+    def test_the_default_model_is_a_pack_model(self):
+        """A config written before the field existed reads as a pack config."""
+        assert PackRepoModel().Type == 'pack'
+        assert PackRepoConfig.TYPE == 'pack'
+
+    def test_a_missing_file_has_no_type(self, fs, run_dir):
+        """A file that does not exist is classified by its reader, not by the disk."""
+        assert model.read_config_type(f'{run_dir}/config/none.yaml') is None
+
+    @pytest.mark.parametrize('content, expected', [
+        # a file the operator emptied, or one that holds comments only
+        ('', ''),
+        ('# note\n', ''),
+        ('Repo:\n  Author: LmeSzinc\n', ''),
+        ('Type: pack\n', 'pack'),
+        ('Type: git\n', 'git'),
+        ('Type: \'\'\n', ''),
+        ('Type:\n', ''),
+    ])
+    def test_read_type(self, fs, run_dir, content, expected):
+        """The Type of the raw yaml is read as it is, without a model."""
+        fs.create_file(config_file(run_dir), contents=content)
+        assert model.read_config_type(config_file(run_dir)) == expected
+
+    @pytest.mark.parametrize('content, match', [
+        ('Type: wheel\n', 'Unknown Type'),
+        ('Type: 3\n', 'Unknown Type'),
+        ('- a\n- b\n', 'not a yaml mapping'),
+        ('Lookback: [unclosed\n', 'not readable yaml'),
+    ])
+    def test_read_type_refused(self, fs, run_dir, content, match):
+        """A file that cannot be classified is reported, and is not written."""
+        fs.create_file(config_file(run_dir), contents=content)
+        with pytest.raises(ConfigError, match=match) as e:
+            model.read_config_type(config_file(run_dir))
+        assert str(config_file(run_dir)) in str(e.value)
+        assert read_text(config_file(run_dir)) == content
+
+    @pytest.mark.parametrize('type_value, expected, matches', [
+        (None, 'pack', True),
+        ('', 'pack', True),
+        ('pack', 'pack', True),
+        ('git', 'pack', False),
+        ('git', 'git', True),
+        ('pack', 'git', False),
+        # only the git reader sees a missing Type: it is a pack config
+        ('', 'git', False),
+    ])
+    def test_config_type_matches(self, type_value, expected, matches):
+        """A file without the key belongs to the pack server, nothing else."""
+        assert model.config_type_matches(type_value, expected) is matches
+
+    def test_a_pack_config_is_read_by_the_pack_reader(self, fs, run_dir):
+        """The Type of the file is its own: the reader takes it and reads the values."""
+        fs.create_file(config_file(run_dir), contents=PACK_CONTENT)
+        config = PackRepoConfig(FILE)
+        assert config.data.Type == 'pack'
+        assert config.data.Repo.Repo == 'AzurLaneAutoScript'
+
+    def test_a_file_without_the_key_is_a_pack_config(self, fs, run_dir):
+        """The pack configs written before the field existed keep running."""
+        fs.create_file(config_file(run_dir), contents=PACK_CONTENT.replace('Type: pack\n', ''))
+        config = PackRepoConfig(FILE)
+        assert config.data.Type == 'pack'
+
+    def test_the_pack_reader_refuses_a_git_config(self, fs, run_dir):
+        """The other Type is refused before the model reads the file, and the file is not rewritten."""
+        fs.create_file(config_file(run_dir), contents=GIT_CONTENT)
+        with pytest.raises(ConfigError, match='declares Type "git"'):
+            PackRepoConfig(FILE)
+        assert read_text(config_file(run_dir)) == GIT_CONTENT
+
+    def test_the_pack_reader_refuses_an_unknown_type(self, fs, run_dir):
+        """An unknown Type names the value and the file."""
+        fs.create_file(config_file(run_dir), contents='Type: wheel\n')
+        with pytest.raises(ConfigError, match="Unknown Type 'wheel'"):
+            PackRepoConfig(FILE)
+
+    def test_a_broken_file_is_not_rewritten(self, fs, run_dir):
+        """A file that cannot be read as yaml is reported, never repaired."""
+        content = 'Type: pack\nLookback: [unclosed\n'
+        fs.create_file(config_file(run_dir), contents=content)
+        with pytest.raises(ConfigError, match='not readable yaml'):
+            PackRepoConfig(FILE)
+        assert read_text(config_file(run_dir)) == content
+
+    def test_iter_files_is_not_here(self):
+        """The reader reads one file: the entry of the run directory lists the folder."""
+        assert not hasattr(PackRepoConfig, 'iter_files')

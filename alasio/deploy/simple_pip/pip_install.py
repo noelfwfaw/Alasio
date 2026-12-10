@@ -5,12 +5,23 @@ The files of a wheel are placed by PEP 427: the members below the root of
 the wheel (the modules and the .dist-info directory) go to the site-packages
 directory of the environment, the members of the .data directory go to the
 locations of its install scheme (Scripts, Include, the root of the
-environment). The installation is then written the way pip writes it: the
-.py files are compiled to .pyc, an INSTALLER file and a RECORD listing every
-installed file are written. The distribution is a PEP 376 installation, pip
-can uninstall it ("pip uninstall", "pip show -f"), importlib.metadata and
-"pip list" read it, and an uninstallation removes exactly the files of the
-RECORD.
+environment). A script of .data/scripts names the interpreter that runs it:
+its "#!python" first line is replaced by the interpreter of the environment,
+the placeholder PEP 427 gives it (see fix_script). The installation is then
+written the way pip writes it: the .py files are compiled to .pyc, an
+INSTALLER file and a RECORD listing every installed file are written.
+
+The console scripts and the gui scripts declared by entry_points.txt are
+generated the way pip generates them: a script that names the interpreter of
+the environment on POSIX, an executable built on the launcher of distlib on
+Windows, read from the environment itself (see entry_scripts.py). The files
+of .data/scripts that wrap a declared entry point are not installed, pip
+drops them as well.
+
+The distribution is a PEP 376 installation, pip can uninstall it
+("pip uninstall", "pip show -f"), importlib.metadata and "pip list" read
+it, and an uninstallation removes exactly the files of the RECORD (see
+dist_info.DistInfo).
 
 The scope is one local wheel file at a time, on purpose: no requirement is
 resolved, no index is queried, no dependency of the distribution is checked,
@@ -18,6 +29,11 @@ and the wheel is not checked against the environment it is installed to (the
 platform tags of its filename, its WHEEL metadata). The caller decides what
 is installed where, the installer reproduces the result of the installation
 only, see the known limitations of SimplePip.
+
+The .py files are compiled by the interpreter of the target environment, not
+by the interpreter running the installer: the .pyc files of one python
+version are invisible to another one. An installation needs the target
+interpreter, SimplePip.from_python() probes it, see install().
 
 Usage:
     python -m alasio.deploy.simple_pip.pip_install demo-1.0-py3-none-any.whl
@@ -29,45 +45,28 @@ Usage:
 """
 import argparse
 import os
-import py_compile
 import stat
+import struct
 import sys
+import sysconfig
 import zipfile
 
-from alasio.backport import removeprefix, removesuffix
+from alasio.backport import removesuffix
+from alasio.deploy.simple_pip.compile.runner import run_compile_batch
+from alasio.deploy.simple_pip.dist_info import DistInfo, assert_inside
+from alasio.deploy.simple_pip.entry_scripts import EntryScripts
 from alasio.deploy.simple_pip.pyc import pyc_path
 from alasio.deploy.simple_pip.python_probe import PythonProbe, Scheme, prefix_of
-from alasio.deploy.simple_pip.whl_record import RecordEntry, RecordManager
+from alasio.deploy.simple_pip.whl_record import RecordManager
 from alasio.ext.cache import cached_property
 from alasio.ext.concurrent.threadpool import THREAD_POOL
 from alasio.ext.path import PathStr
-from alasio.ext.path.calc import is_abspath, subpath_to, to_posix
+from alasio.ext.path.calc import is_abspath, to_posix
 from alasio.logger import logger
 
 # Categories of the .data directory of a wheel, PEP 427 maps the files of a
 # wheel to the keys of the install scheme of the environment. Same keys as pip.
 DATA_CATEGORIES = ('purelib', 'platlib', 'scripts', 'data', 'headers')
-
-
-def assert_inside(root, path):
-    """
-    Check that a path is inside a directory.
-
-    The members of a wheel are not trusted, a member named "../../evil.py"
-    would be installed outside of the install scheme. pip rejects such wheels
-    the same way (assert_no_path_traversal in pip's wheel.py).
-
-    Args:
-        root (str): Directory the files of the wheel may be installed to
-        path (str): Target path of a wheel member
-
-    Raises:
-        ValueError: If path is not inside root
-    """
-    root = to_posix(os.path.normpath(root)).rstrip('/')
-    path = to_posix(os.path.normpath(path))
-    if path != root and not path.startswith(f'{root}/'):
-        raise ValueError(f'File of the wheel is outside of the install directory: {path}')
 
 
 def join_target(root, subpath):
@@ -106,197 +105,31 @@ def zip_item_is_executable(member):
     return bool(mode and stat.S_ISREG(mode) and mode & 0o111)
 
 
-class DistInfo:
+def fix_script(data, python_executable):
     """
-    The .dist-info directory of an installed distribution, PEP 376.
+    Replace the "#!python" first line of a script with the target interpreter.
 
-    Files are deleted the way pip deletes them: only the files recorded in
-    the RECORD are removed, a directory is removed only when it becomes
-    empty, so the files of an other distribution sharing a directory are
-    never removed. The removal is best effort, a file that can not be
-    removed is left.
+    A script of .data/scripts carries the placeholder "#!python", PEP 427: the
+    installer replaces it with the path of the interpreter that runs the
+    script. The whole first line is replaced and the rest of the file is kept
+    as it is, the same way pip does (fix_script in pip's install/wheel.py):
+    "#!python -u" loses its arguments, and the line is terminated the way the
+    platform terminates a line, whatever the wheel was built with.
 
-    Attributes:
-        dist_info (PathStr): Path of the .dist-info directory
-        site_packages (PathStr): Path of the site-packages directory
-        prefix (PathStr): Path of the environment root
+    Args:
+        data (bytes): Content of the script
+        python_executable (str): Python executable of the target environment,
+            the interpreter written after "#!"
+
+    Returns:
+        bytes: Content of the script, unchanged when its first line does not
+            start with "#!python"
     """
-
-    def __init__(self, dist_info, prefix=None):
-        """
-        Args:
-            dist_info (str | PathStr): Path of the .dist-info directory
-            prefix (str | PathStr): Root of the python environment, the base
-                of the install scheme. Defaults to None, derived from the
-                layout of site-packages (see prefix_of)
-        """
-        self.dist_info = PathStr.new(dist_info)
-        self.site_packages = self.dist_info.uppath()
-        if prefix is None:
-            self.prefix = prefix_of(self.site_packages)
-        else:
-            self.prefix = PathStr.new(prefix)
-
-    @cached_property
-    def top_level_list(self):
-        """
-        Top level names of the distribution, read from top_level.txt.
-
-        Informational, the file is not written by all build backends, use
-        the RECORD to know the files of the distribution.
-
-        Returns:
-            list[str]: Import names, top level only, posix style
-        """
-        file = self.dist_info / 'top_level.txt'
-        try:
-            content = file.atomic_read_text()
-        except FileNotFoundError:
-            return []
-
-        out = []
-        for row in content.splitlines():
-            # adodbapi
-            # win32\lib\afxres
-            if not row:
-                continue
-            row = to_posix(row)
-            out.append(row)
-        return out
-
-    @cached_property
-    def record_list(self) -> "dict[str, RecordEntry]":
-        """
-        Returns:
-            dict[str, RecordEntry]: key is the path of the RECORD entry,
-                relative to site-packages
-        """
-        file = self.dist_info / 'RECORD'
-        try:
-            content = file.atomic_read_bytes()
-        except FileNotFoundError:
-            return {}
-
-        record = RecordManager()
-        record.load_bytes(content)
-        return record.entries
-
-    def resolve_path(self, path):
-        """
-        Resolve a path of a RECORD entry against site-packages.
-
-        The paths of a RECORD are relative to site-packages, PEP 376, files
-        installed outside of it, e.g. scripts, are recorded with "../..".
-
-        Args:
-            path (str): Path of a RECORD entry
-
-        Returns:
-            PathStr: Absolute posix path
-        """
-        return PathStr.new(os.path.abspath(os.path.join(self.site_packages, to_posix(path))))
-
-    @cached_property
-    def record_paths(self) -> "dict[str, PathStr]":
-        """
-        The recorded paths resolved against site-packages.
-
-        The paths are not checked against the disk: a RECORD lists files,
-        PEP 376, and removing a file that is already gone is cheaper than
-        the stat() of every entry.
-
-        Returns:
-            dict[str, PathStr]: key is the path of the RECORD entry,
-                value is the absolute path of the file
-        """
-        return {path: self.resolve_path(path) for path in self.record_list}
-
-    @cached_property
-    def folder_to_delete(self) -> "list[PathStr]":
-        """
-        The directories of the distribution, the deepest first.
-
-        Every directory holding a recorded file is listed, the removal of
-        the files empties the deepest directories first, os.rmdir() then
-        removes them from the deepest to the shallowest. A directory that
-        is not empty, e.g. one holding a file of an other distribution or
-        a file created after the installation, is left as is, the removal
-        is best effort.
-
-        The directories outside of site-packages holding the files
-        installed outside of it, e.g. Scripts, are listed too. site-packages
-        itself and the root of the environment are never removed.
-
-        Returns:
-            list[PathStr]: Paths of the directories
-        """
-        site_packages = self.site_packages
-        prefix = self.prefix
-        out = set()
-        for path in self.record_paths.values():
-            folder = path.uppath()
-            # The prefix is a directory of the environment, the root "/" of a
-            # POSIX environment included: subpath_to() checks the boundary at
-            # a separator, a plain f'{prefix}/' would build "//" for the root
-            # and then no directory would be inside of it
-            while (
-                folder != site_packages
-                and folder != prefix
-                and subpath_to(folder, prefix) is not None
-            ):
-                out.add(folder)
-                folder = folder.uppath()
-        # The longest path is the deepest directory, it has to be removed first
-        return sorted(out, key=len, reverse=True)
-
-    @property
-    def name(self):
-        """
-        Name of the distribution of the .dist-info directory.
-
-        "demo-1.0.dist-info" gives "demo", PEP 427 replaces the hyphens of
-        a name with underscores in the directory name.
-
-        Returns:
-            str: Name of the distribution
-        """
-        return removesuffix(self.dist_info.name, '.dist-info').rpartition('-')[0]
-
-    def uninstall(self):
-        """
-        Remove the files of the distribution recorded in the RECORD.
-
-        The removal is best effort: a file that can not be removed, e.g. a
-        file held by a running process, is left, and a directory is only
-        removed when it is empty, so the files of an other distribution
-        sharing a directory are never removed.
-
-        Returns:
-            tuple[int, int] | None: Number of files and directories removed,
-                None if the distribution has no RECORD of its files, pip
-                refuses to uninstall such a distribution as well ("no RECORD
-                file was found")
-        """
-        if not self.record_list:
-            if (self.dist_info / 'RECORD').exists():
-                logger.warning(f'Cannot uninstall {self.name}: the RECORD lists no file')
-            else:
-                logger.warning(f'Cannot uninstall {self.name}: no RECORD file, unknown files of the package')
-            return None
-
-        files = 0
-        for path in self.record_paths.values():
-            try:
-                if path.file_remove():
-                    files += 1
-            except OSError:
-                # A file that can not be removed is left, the removal is best effort
-                continue
-        folders = 0
-        for folder in self.folder_to_delete:
-            if folder.folder_rmtree_empty():
-                folders += 1
-        return files, folders
+    firstline, _, rest = data.partition(b'\n')
+    if not firstline.startswith(b'#!python'):
+        return data
+    exename = python_executable.encode(sys.getfilesystemencoding())
+    return b'#!' + exename + os.linesep.encode('ascii') + rest
 
 
 class SimplePip:
@@ -309,42 +142,72 @@ class SimplePip:
     installed file with the checksum of its content, so pip can uninstall
     the installation ("pip uninstall", "pip show -f").
 
-    The environment is a directory of a python environment, the site-packages
-    of an environment running this process or of another one, see from_python().
+    The environment is the environment of a python interpreter, the one
+    running this process or another one: from_python() and from_current()
+    probe an interpreter and are the entry points of this class. The prefix
+    of the environment and its install scheme are derived from the layout of
+    site-packages, see prefix_of and Scheme.from_layout. An installation
+    needs the interpreter of that environment: it compiles the .pyc files of
+    the distribution, see install() and run_compile_batch().
 
     Known limitations:
-        - the console scripts declared in entry_points.txt are not generated,
-          a warning is printed, only the .data/scripts files are installed
         - only the .dist-info installations are supported, PEP 376, the legacy
           .egg-info installations of setuptools are not
 
     Attributes:
+        python_executable (str): Python executable of the environment, it
+            compiles the .pyc files of an installation
         site_packages (PathStr): Path of the site-packages directory, posix style
         prefix (PathStr): Path of the environment root, the bound of the
-            directories an uninstallation may remove, posix style
+            directories an uninstallation may remove, posix style, derived
+            from the layout of site-packages (see prefix_of)
         scheme (Scheme): Install scheme of the environment, where the
-            categories of the .data directory of a wheel are installed to
+            categories of the .data directory of a wheel are installed to,
+            derived from the layout of site-packages (see Scheme.from_layout)
+        cache_tag (str | None): Cache tag of the .pyc files of the
+            environment, e.g. "cpython-311", None when the interpreter did
+            not report one
+        platform (str): Platform of the environment, e.g. "win-amd64", the
+            kind of the entry point scripts and the launcher of Windows are
+            picked by it
+        pointer_size (int): Pointer size of the interpreter, 8 for a 64 bit
+            one, the launcher of a Windows script is picked by it
+        version_info (tuple[int, int]): Version of the interpreter, the
+            versioned wrappers pip adds to its own wheel are named after it
     """
 
-    def __init__(self, site_packages, prefix=None, scheme=None):
+    def __init__(self, python_executable, site_packages, cache_tag=None,
+                 platform=None, pointer_size=None, version_info=None):
         """
+        Use from_python() or from_current() instead of calling the
+        constructor: an environment is read from its interpreter.
+
         Args:
+            python_executable (str): Python executable of the environment, it
+                compiles the .pyc files of an installation
             site_packages (str | PathStr): Path of the site-packages directory,
                 a native path is accepted, it is normalized to the posix style,
                 a posix path without a drive is a path of the current drive on
                 Windows
-            prefix (str | PathStr): Root of the python environment. Defaults to
-                None, derived from the layout of site-packages (see prefix_of),
-                from_python() passes the sys.prefix of the interpreter it probed,
-                the posix style of site_packages applies to it as well
-            scheme (Scheme): Install scheme of the environment. Defaults to
-                None, derived from the layout of site-packages (see
-                Scheme.from_layout), from_python() passes the scheme of the
+            cache_tag (str): Cache tag of the .pyc files of the environment.
+                Defaults to None, from_python() passes the tag of the
                 interpreter it probed
+            platform (str): Platform of the environment, sysconfig.get_platform()
+                of its interpreter, e.g. "win-amd64". Defaults to None, the
+                platform of the running interpreter
+            pointer_size (int): Pointer size of the interpreter,
+                struct.calcsize("P"). Defaults to None, the pointer size of
+                the running interpreter
+            version_info (tuple[int, int]): Version of the interpreter.
+                Defaults to None, the version of the running interpreter
 
         Raises:
-            ValueError: If site_packages or prefix is not an absolute path
+            ValueError: If python_executable is empty, or site_packages is
+                not an absolute path
         """
+        if not python_executable:
+            raise ValueError('python_executable is required')
+        self.python_executable = python_executable
         site_packages = PathStr.new(site_packages)
         # The paths of this module are posix style: an environment of Windows
         # keeps its drive (E:/envs/alasio/Lib/site-packages), an environment of
@@ -355,28 +218,26 @@ class SimplePip:
         if not is_abspath(site_packages):
             raise ValueError(f'site-packages is not an absolute path: "{site_packages}"')
         self.site_packages = site_packages
-
-        if prefix is None:
-            self.prefix = prefix_of(site_packages)
-        else:
-            prefix = PathStr.new(prefix)
-            if not is_abspath(prefix):
-                raise ValueError(f'prefix is not an absolute path: "{prefix}"')
-            self.prefix = prefix
-
-        if scheme is None:
-            self.scheme = Scheme.from_layout(site_packages, prefix=self.prefix)
-        else:
-            self.scheme = scheme
+        self.prefix = prefix_of(site_packages)
+        self.scheme = Scheme.from_layout(site_packages, prefix=self.prefix)
+        self.cache_tag = cache_tag
+        # The environment is the one of a python executable, the values of
+        # the running interpreter are the default of a hand built installer,
+        # from_python() and from_current() pass the values they probed
+        self.platform = platform or sysconfig.get_platform()
+        self.pointer_size = pointer_size or struct.calcsize('P')
+        version_info = version_info or sys.version_info
+        self.version_info = (int(version_info[0]), int(version_info[1]))
 
     @classmethod
     def from_python(cls, python_executable):
         """
         Create a SimplePip of the environment of a python executable.
 
-        The interpreter is probed once for the paths of its own environment
-        (PythonProbe): the site-packages directory to install to, the prefix
-        of the environment and its install scheme.
+        The interpreter is probed once for the environment of its packages
+        (PythonProbe): the site-packages directory to install to and the
+        cache tag of its bytecode, the prefix and the install scheme are
+        derived from the layout of that directory.
 
         Args:
             python_executable (str): Path of the python executable of the
@@ -386,11 +247,99 @@ class SimplePip:
             SimplePip:
 
         Raises:
-            ValueError: If the interpreter can not be probed, or its output
-                holds no site-packages directory
+            ValueError: If the interpreter can not be probed, its output
+                holds no site-packages directory, or no cache tag
         """
-        probe = PythonProbe.from_python(python_executable)
-        return cls(probe.site_packages, prefix=probe.prefix, scheme=probe.scheme)
+        return cls._from_probe(PythonProbe.from_python(python_executable))
+
+    @classmethod
+    def from_current(cls):
+        """
+        Create a SimplePip of the environment of the interpreter running this
+        process.
+
+        The environment is read in process, the interpreter is not started as
+        a subprocess (see PythonProbe.from_current).
+
+        Returns:
+            SimplePip:
+
+        Raises:
+            ValueError: If the interpreter reports no site-packages directory
+                or no cache tag
+        """
+        return cls._from_probe(PythonProbe.from_current())
+
+    @classmethod
+    def _from_probe(cls, probe):
+        """
+        Create a SimplePip from the probe of the target interpreter.
+
+        Args:
+            probe (PythonProbe): Probe of the environment to install to
+
+        Returns:
+            SimplePip:
+
+        Raises:
+            ValueError: If the probe holds no cache tag
+        """
+        if not probe.cache_tag:
+            raise ValueError(
+                f'Failed to get cache tag from {probe.python_executable}, '
+                f'the pyc files of the environment can not be compiled')
+        return cls(
+            probe.python_executable, probe.site_packages,
+            cache_tag=probe.cache_tag,
+            platform=probe.platform,
+            pointer_size=probe.pointer_size,
+            version_info=probe.version_info,
+        )
+
+    @cached_property
+    def entry_scripts(self):
+        """
+        The entry point scripts of the environment.
+
+        The single instance an installation of this environment uses: it
+        holds the interpreter, the scripts directory and the platform of the
+        environment, and caches the launcher of Windows and the shebang of
+        each group it reads (see EntryScripts). The site-packages of the
+        running interpreter is the fallback source of the launcher, for a
+        target environment built without pip.
+
+        The launcher is read from the environment, so the cache lives as long
+        as the environment does not change: install() and uninstall() drop it
+        when they change the files of the environment (see
+        _environment_changed), the next installation reads the launcher of
+        the environment as it is then.
+
+        Returns:
+            EntryScripts: The generator of the scripts of every installation
+                of this environment
+        """
+        return EntryScripts(
+            python_executable=self.python_executable,
+            scripts_dir=self.scheme.scripts,
+            site_packages=self.site_packages,
+            platform=self.platform,
+            pointer_size=self.pointer_size,
+            version_info=self.version_info,
+        )
+
+    def _environment_changed(self):
+        """
+        Drop what this installer read from the environment and is now stale.
+
+        The entry scripts hold the launcher of distlib read from the
+        site-packages of the environment: an installation replaces the files
+        of a distribution, and a distribution may be pip itself, whose copy of
+        distlib provides the launcher. The next access builds the entry
+        scripts again, so the launcher of a later installation is the one the
+        environment holds after this change, and a launcher an earlier read
+        found missing is looked for again.
+        """
+        cached_property.pop(self, 'entry_scripts')
 
     @property
     def dist_info(self) -> "dict[str, PathStr]":
@@ -461,6 +410,8 @@ class SimplePip:
         if result is None:
             return False
         files, folders = result
+        # The files of the environment changed, a launcher read before is stale
+        self._environment_changed()
         logger.info(f'Uninstalled {name}: {files} files, {folders} folders removed')
         return True
 
@@ -479,16 +430,50 @@ class SimplePip:
         refused while the previous installation of the distribution is still
         in place.
 
+        The scripts of .data/scripts are installed the way pip installs them:
+        a "#!python" first line names the interpreter of the environment (see
+        fix_script), and the RECORD holds the checksum of the rewritten file.
+        The files of .data/scripts that wrap a declared entry point are not
+        installed, pip drops them and generates the script instead.
+
+        The console scripts and the gui scripts declared by entry_points.txt
+        are generated the way pip generates them: a script that names the
+        interpreter of the environment on POSIX, an executable built on the
+        launcher of distlib on Windows, read from the environment (see
+        entry_scripts.py). An environment without a launcher is reported and
+        the scripts of the wheel are not generated, the files of the wheel are
+        installed all the same.
+
+        The .py files are compiled by the interpreter of the environment, the
+        installer runs it on the whole batch of the wheel (see
+        run_compile_batch). An environment whose interpreter reported no
+        cache tag can not compile the installation, it is refused before the
+        environment is touched: a distribution without its bytecode would be
+        a different installation.
+
         Args:
             wheel (str | PathStr): Path of the .whl file
 
         Raises:
             ValueError: If the wheel is invalid, e.g. it holds no or several
-                .dist-info directories, an unknown .data category, or a file
-                outside of the install directory
+                .dist-info directories, a malformed member of a .data
+                directory, an unknown .data category, a file outside of the
+                install directory, a non UTF-8 entry_points.txt, an entry
+                point name that can not be a file name, or an entry point
+                without a callable; or the environment holds no cache tag (see
+                SimplePip.from_python)
             FileNotFoundError: If the wheel does not exist
             zipfile.BadZipFile: If the wheel is not a zip file
         """
+        if not self.cache_tag:
+            raise ValueError(
+                'No cache tag of the target interpreter, the pyc files of an '
+                'installation are named after it: create the installer with '
+                'SimplePip.from_python() or SimplePip.from_current()')
+        # The entry scripts are read from the environment as it is now: what
+        # an earlier access read (a launcher, or a launcher that was missing)
+        # is not used to install this wheel
+        self._environment_changed()
         wheel = PathStr.new(wheel)
         with THREAD_POOL.wait_jobs() as pool:
             with zipfile.ZipFile(wheel, 'r') as zf:
@@ -499,24 +484,24 @@ class SimplePip:
                 # dist_info_folder is like "alasio-0.1.0.dist-info"
                 package_version = removesuffix(dist_info_folder, '.dist-info')
                 package_name, _, _ = package_version.partition('-')
-                data_folder = f'{package_version}.data'
 
                 # 3. Plan the installation before the environment is touched,
                 #    a wheel that is refused leaves the installed version in place
-                members = self._plan_members(zf, dist_info_folder, data_folder, package_name, wheel)
+                planned_scripts, wrapper_names = self._plan_scripts(zf, dist_info_folder, wheel)
+                members = self._plan_members(
+                    zf, dist_info_folder, package_name, wheel, wrapper_names)
 
-                # 4. Warn about the files that are not installed, before the
-                #    installation can no longer be undone
-                self._warn_entry_points(zf, dist_info_folder)
-
-                # 5. Uninstall the previous installation of the package
+                # 4. Uninstall the previous installation of the package
                 self.uninstall(package_name)
 
-                # 6. Extract files
+                # 5. Extract files
                 logger.info(f'Installing {package_name} to {self.site_packages}')
                 record = RecordManager()
-                for member, target in members:
+                for member, target, category in members:
                     data = zf.read(member)
+                    # A script names the interpreter that runs it, PEP 427
+                    if category == 'scripts':
+                        data = fix_script(data, self.python_executable)
                     pool.start_thread_soon(self._write_file, target, data, zip_item_is_executable(member))
 
                     # Add to record
@@ -524,12 +509,14 @@ class SimplePip:
                     record_rel_path = to_posix(os.path.relpath(target, self.site_packages))
                     record.add_content(record_rel_path, data)
 
-        # 7. Compile .py files
+                # 6. Generate the scripts of the entry points
+                self._install_scripts(planned_scripts, pool, record)
+
+        # 7. Compile .py files with the interpreter of the target environment
         files = list(record.iter_py_files())
         logger.info(f'Compiling {len(files)} py files')
-        with THREAD_POOL.wait_jobs() as pool:
-            for entry in files:
-                pool.start_thread_soon(self._create_pyc, record, entry.path)
+        if files:
+            self._compile_pyc(record, files)
 
         # 8. Write INSTALLER
         installer_rel_path = f'{dist_info_folder}/INSTALLER'
@@ -540,6 +527,9 @@ class SimplePip:
         record.add_content(f'{dist_info_folder}/RECORD', None)
         record_file = self.site_packages / dist_info_folder / 'RECORD'
         record_file.file_write(record.dump_bytes())
+        # The files of the environment changed, a launcher read before (or
+        # found missing then) is stale for the next installation
+        self._environment_changed()
         logger.info(f'Successfully installed {package_name}')
 
     @staticmethod
@@ -571,7 +561,7 @@ class SimplePip:
             raise ValueError(f'Invalid wheel, missing .dist-info/METADATA: {wheel}')
         return dist_info_folder
 
-    def _plan_members(self, zf, dist_info_folder, data_folder, package_name, wheel):
+    def _plan_members(self, zf, dist_info_folder, package_name, wheel, wrapper_names):
         """
         Resolve the install path of every file of a wheel before installing it.
 
@@ -586,17 +576,22 @@ class SimplePip:
         Args:
             zf (zipfile.ZipFile): Opened wheel
             dist_info_folder (str): Name of the .dist-info directory
-            data_folder (str): Name of the .data directory, "<name>-<version>.data"
             package_name (str): Name of the distribution
             wheel (str): Path of the wheel, for error messages
+            wrapper_names (Collection[str]): Names the wheel declares as entry
+                points, the .data/scripts files that wrap them are not
+                installed (see _plan_scripts)
 
         Returns:
-            list[tuple[zipfile.ZipInfo, PathStr]]: The members to install and
-                their target, in the order of the wheel
+            list[tuple[zipfile.ZipInfo, PathStr, str | None]]: The members to
+                install, their target and the category of the .data directory
+                they come from, in the order of the wheel. The category is
+                None for the members installed to site-packages.
 
         Raises:
-            ValueError: If a member holds an unknown .data category, or
-                would be installed outside of the install directory
+            ValueError: If a member of a .data directory is malformed or holds
+                an unknown .data category, or the member would be installed
+                outside of the install directory
         """
         out = []
         for member in zf.infolist():
@@ -609,67 +604,120 @@ class SimplePip:
             if rel_path == f'{dist_info_folder}/RECORD':
                 continue
 
-            target = self._member_target(rel_path, data_folder, package_name, wheel)
-            if target is None:
+            target, category = self._member_target(rel_path, package_name, wheel)
+            # A wrapper of an entry point is dropped, the script of the entry
+            # point is generated by the installation instead, pip does the same
+            if category == 'scripts' and EntryScripts.is_wrapper(target.name, wrapper_names):
                 continue
-            out.append((member, target))
+            out.append((member, target, category))
         return out
 
-    @staticmethod
-    def _warn_entry_points(zf, dist_info_folder):
+    def _plan_scripts(self, zf, dist_info_folder, wheel):
         """
-        Warn about the console scripts declared by a wheel.
+        Read the entry point scripts a wheel declares, and check them.
 
-        The entry_points.txt of a wheel declares the scripts to generate,
-        pip generates them with the launcher of the platform. SimplePip
-        installs the files of the wheel only, the declared but not generated
-        scripts are reported, so a missing script is not a surprise.
+        The scripts are planned before the environment is touched: a name
+        that can not be a file name of the platform, a value that does not
+        name a callable, or a file that can not be decoded aborts the
+        installation while the previous version of the distribution is still
+        installed. pip refuses such a wheel as well.
 
         Args:
             zf (zipfile.ZipFile): Opened wheel
             dist_info_folder (str): Name of the .dist-info directory
+            wheel (str): Path of the wheel, for error messages
+
+        Returns:
+            tuple[list[EntryScript], set[str]]: The scripts to generate (see
+                EntryScripts.plan) and the names the wheel declares, the
+                files of .data/scripts that wrap them are not installed
+
+        Raises:
+            ValueError: If entry_points.txt is not UTF-8, a script name can
+                not be a file name of the platform, or a value does not name
+                a callable
         """
         try:
             content = zf.read(f'{dist_info_folder}/entry_points.txt')
         except KeyError:
-            return
-        text = content.decode('utf-8')
-        groups = [group for group in ('console_scripts', 'gui_scripts') if f'[{group}]' in text]
-        if groups:
-            logger.warning(f'{"/".join(groups)} of the wheel are not generated by SimplePip')
+            return [], set()
+        try:
+            text = content.decode('utf-8')
+        except UnicodeDecodeError as e:
+            # An entry_points.txt that can not be decoded makes the wheel
+            # invalid: pip refuses it as well (read_text of its
+            # WheelDistribution raises UnsupportedWheel), and an installation
+            # that silently drops the declared commands is worse than a
+            # refusal
+            raise ValueError(
+                f'Invalid wheel, entry_points.txt is not UTF-8, {e}: {wheel}') from e
+        groups = self.entry_scripts.parse(text)
+        return self.entry_scripts.plan(groups), self.entry_scripts.names(groups)
 
-    def _member_target(self, rel_path, data_folder, package_name, wheel):
+    def _install_scripts(self, planned, pool, record):
+        """
+        Generate the scripts of the entry points of an installation.
+
+        The files to write come from the entry scripts of the environment
+        (EntryScripts.iter_files): the script of POSIX and the executable of
+        Windows are decided there, the installer writes them like any other
+        file of the wheel and records them in the RECORD. An environment
+        without the launcher of distlib generates no script, the warning is
+        logged there and the files of the wheel are installed all the same.
+
+        Args:
+            planned (list[EntryScript]): Scripts to generate, see
+                _plan_scripts
+            pool (WaitJobsWrapper): Thread pool of the installation
+            record (RecordManager): RECORD of the installation
+        """
+        for filename, data in self.entry_scripts.iter_files(planned):
+            target = self.entry_scripts.scripts_dir / filename
+            pool.start_thread_soon(self._write_file, target, data, True)
+            record.add_content(to_posix(os.path.relpath(target, self.site_packages)), data)
+
+    def _member_target(self, rel_path, package_name, wheel):
         """
         Resolve the install path of a member of a wheel, PEP 427.
 
+        A member is a member of a .data directory when the first component of
+        its path ends with ".data", whatever the name of the distribution: the
+        wheel of demo may carry a directory named other-1.0.data, pip only
+        looks at the suffix (is_data_scheme_path in pip's install/wheel.py).
+
         Args:
             rel_path (str): Name of the member in the wheel
-            data_folder (str): Name of the .data directory, "<name>-<version>.data"
             package_name (str): Name of the distribution
             wheel (str): Path of the wheel, for error messages
 
         Returns:
-            PathStr | None: Path of the target, None if the member is a
-                directory entry of .data, its files are handled one by one
+            tuple[PathStr, str | None]: Path of the target and the category of
+                the .data directory, None as the category for a member
+                installed to site-packages
 
         Raises:
-            ValueError: If the member holds an unknown .data category, or
-                would be installed outside of the install directory
+            ValueError: If a member of a .data directory is not named
+                "<name>.data/<category>/<path>", holds an unknown category,
+                or would be installed outside of the install directory
         """
-        if not rel_path.startswith(f'{data_folder}/'):
+        folder, _, content_path = rel_path.partition('/')
+        if not folder.endswith('.data'):
             # Normal files and .dist-info files, installed to site-packages
-            return join_target(self.site_packages, rel_path)
+            return join_target(self.site_packages, rel_path), None
 
-        content_path = removeprefix(rel_path, f'{data_folder}/')
         category, sep, subpath = content_path.partition('/')
-        if not sep:
-            # A directory entry of .data, the files of it are handled one by one
-            return None
+        if not category or not sep or not subpath:
+            # pip refuses a .data member without the scheme key or without the
+            # path below it (make_data_scheme_file), a directory entry of .data
+            # itself is filtered out by the caller
+            raise ValueError(
+                f'Invalid wheel, unexpected .data member "{rel_path}", expected '
+                f'"<name>.data/<category>/<path>": {wheel}')
         if category not in DATA_CATEGORIES:
             raise ValueError(
                 f'Invalid wheel, unsupported .data directory "{category}", '
                 f'expected one of {", ".join(DATA_CATEGORIES)}: {wheel}')
-        return join_target(self.scheme.dir_of(category, package_name), subpath)
+        return join_target(self.scheme.dir_of(category, package_name), subpath), category
 
     @staticmethod
     def _write_file(target, data, executable=False):
@@ -686,33 +734,44 @@ class SimplePip:
         if executable:
             os.chmod(target, os.stat(target).st_mode | 0o111)
 
-    def _create_pyc(self, record, path):
+    def _compile_pyc(self, record, files):
         """
-        Compile a .py file of the installation and record the .pyc file.
+        Compile the .py files of an installation and record the .pyc files.
 
-        The .pyc file is recorded without checksum and size, pip does the
-        same, the file is regenerated by python when the source changes.
-        Like pip, the .py files are compiled at install time, so that the
-        first import does not need to write to site-packages.
+        The whole list of files is prepared first and compiled by one process
+        of the target interpreter, not a process per file. The .pyc file of a
+        source is named after the cache tag of the target, the interpreter
+        reading the installation finds it without recompiling the source.
+        The .pyc files are recorded without checksum and size, pip does the
+        same, python regenerates a .pyc file whose source changed.
+
+        A failure is not an error of the installation, pip compiles best
+        effort as well: a file that does not compile (e.g. the source of
+        another python version) stays without bytecode and python compiles it
+        at the first import, which reports the real error then.
 
         Args:
             record (RecordManager): RECORD of the installation
-            path (str): Path of the .py file, relative to site-packages
+            files (list[RecordEntry]): .py files to compile
         """
-        py_file = str(self.site_packages / path)
+        jobs = []
+        for entry in files:
+            path = entry.path
+            py_file = str(self.site_packages / path)
+            pyc_file = pyc_path(py_file, cache_tag=self.cache_tag)
+            pyc_rel = to_posix(os.path.relpath(pyc_file, self.site_packages))
+            jobs.append([py_file, pyc_file, path, pyc_rel])
+
         try:
-            # The in-tree name of the installation, see pyc_path() for why it is
-            # not importlib.util.cache_from_source()
-            pyc_file = pyc_path(py_file)
-            py_compile.compile(py_file, cfile=pyc_file, dfile=path)
-        except Exception as e:
-            # Some .py files might not be compilable (e.g. templates, incomplete scripts)
-            logger.warning(f'Failed to compile {path}: {e}')
+            result = run_compile_batch(self.python_executable, jobs)
+        except ValueError as e:
+            logger.warning(f'Failed to compile {len(jobs)} py files: {e}')
             return
 
-        # Add .pyc to record
-        rel_pyc = to_posix(os.path.relpath(pyc_file, self.site_packages))
-        record.add_content(rel_pyc, None)
+        for path, reason in result['failures']:
+            logger.warning(f'Failed to compile {path}: {reason}')
+        for pyc_rel in result['compiled']:
+            record.add_content(pyc_rel, None)
 
 
 def main():
@@ -721,10 +780,12 @@ def main():
     interpreter.
 
     The environment is the one of the running interpreter unless another one
-    is named: --python probes the environment of that interpreter (see
-    PythonProbe.from_python), --site-packages installs into the given
-    site-packages directory without probing an interpreter, e.g. for a tree
-    of an other device whose python can not be run.
+    is named: from_current() reads the environment of this process, no probe
+    process is started; --python probes the environment of that interpreter
+    instead (see PythonProbe.from_python), and the probed interpreter compiles
+    the .pyc files of the installation. There is no installation without an
+    interpreter: an environment whose python can not be run can not compile
+    the bytecode its packages need.
 
     Raises:
         SystemExit: If the arguments are invalid, the target environment can
@@ -737,31 +798,19 @@ def main():
         'wheel', nargs='+',
         help='path of the .whl file to install, one or more',
     )
-    target = parser.add_mutually_exclusive_group()
-    target.add_argument(
+    parser.add_argument(
         '--python',
         help='python executable of the environment to install to, default to the running interpreter',
     )
-    target.add_argument(
-        '--site-packages',
-        help='site-packages directory of the environment to install to, no interpreter is probed',
-    )
-    parser.add_argument(
-        '--prefix',
-        help='root of the environment to install to, only with --site-packages, '
-             'derived from the layout of site-packages by default',
-    )
     args = parser.parse_args()
-    if args.prefix and not args.site_packages:
-        parser.error('--prefix requires --site-packages')
 
     try:
-        if args.site_packages:
-            pip = SimplePip(args.site_packages, prefix=args.prefix)
-        else:
-            pip = SimplePip.from_python(args.python or sys.executable)
+        pip = SimplePip.from_python(args.python) if args.python else SimplePip.from_current()
     except ValueError as e:
+        # parser.error() exits the process, the return is for the reader: no
+        # installer exists when the environment can not be read
         parser.error(str(e))
+        return
 
     for wheel in args.wheel:
         try:

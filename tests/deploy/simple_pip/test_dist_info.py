@@ -1,14 +1,20 @@
+import csv
 import os
 
 import pytest
 
-from alasio.deploy.simple_pip.pip_install import DistInfo
+from alasio.deploy.simple_pip.dist_info import DistInfo
+from alasio.ext.path import PathStr
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
 from tests.deploy.simple_pip.conftest import (
     SCRIPTS_DIR, SITE_PACKAGES_REL, abs_path, create_dist, list_files, list_folders, outside, sha256_record,
     site_branch, site_packages
 )
+
+pytestmark = [
+    pytest.mark.parallel,
+]
 
 # RECORD path of the script installed outside of site-packages
 TOOL = outside(f'{SCRIPTS_DIR}/demo-tool')
@@ -53,6 +59,22 @@ class TestRecordList:
     def test_record_list_empty(self, fs):
         dist = create_dist(fs, {'demo/__init__.py': b''}, record=[])
         assert dist.record_list == {}
+
+    def test_record_list_not_utf8(self, fs):
+        """PEP 376 requires the RECORD to be UTF-8, the reader does not guess a code page."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=False)
+        fs.create_file(f'{site}/demo-1.0.dist-info/RECORD', contents=b'demo/\xff.py,sha256=abc,1\n')
+        with pytest.raises(UnicodeDecodeError):
+            dist.record_list
+
+    def test_record_list_nul_byte(self, fs):
+        """A RECORD holding a NUL byte is not a csv file of paths."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=False)
+        fs.create_file(f'{site}/demo-1.0.dist-info/RECORD', contents=b'demo/a\x00b.py,sha256=abc,1\n')
+        with pytest.raises(csv.Error):
+            dist.record_list
 
 
 class TestResolvePath:
@@ -104,6 +126,114 @@ class TestRecordPaths:
         }
 
 
+class TestUninstallPaths:
+    def test_uninstall_paths(self, fs):
+        """The recorded files, then the bytecode next to their sources."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n', 'demo/core.py': b'b = 2\n'})
+        fs.create_file(f'{site}/demo/__init__.pyc', contents=b'')
+        fs.create_file(f'{site}/demo/core.pyo', contents=b'')
+        assert [str(path) for path in dist.uninstall_paths] == [
+            f'{site}/demo/__init__.py',
+            f'{site}/demo/core.py',
+            f'{site}/demo-1.0.dist-info/METADATA',
+            f'{site}/demo-1.0.dist-info/RECORD',
+            f'{site}/demo/__init__.pyc',
+            f'{site}/demo/core.pyo',
+        ]
+
+    def test_uninstall_paths_any_cache_tag(self, fs):
+        """The bytecode of every interpreter and optimization level is listed."""
+        site = site_packages(fs)
+        cache = f'{site}/demo/__pycache__'
+        fs.create_file(f'{cache}/__init__.cpython-38.pyc', contents=b'')
+        fs.create_file(f'{cache}/__init__.cpython-311.pyc', contents=b'')
+        fs.create_file(f'{cache}/__init__.cpython-311.opt-1.pyc', contents=b'')
+        # The bytecode of another source of the same folder does not belong
+        # to the distribution, its source is not recorded here
+        fs.create_file(f'{cache}/other.cpython-311.pyc', contents=b'')
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'})
+        assert [str(path) for path in dist.uninstall_paths] == [
+            f'{site}/demo/__init__.py',
+            f'{site}/demo-1.0.dist-info/METADATA',
+            f'{site}/demo-1.0.dist-info/RECORD',
+            f'{cache}/__init__.cpython-311.opt-1.pyc',
+            f'{cache}/__init__.cpython-311.pyc',
+            f'{cache}/__init__.cpython-38.pyc',
+        ]
+
+    def test_uninstall_paths_only_existing_and_sources(self, fs):
+        """A bytecode path that does not exist, or belongs to a non-source, is not listed."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n', 'demo/data.txt': b'data\n'})
+        assert [str(path) for path in dist.uninstall_paths] == [
+            f'{site}/demo/__init__.py',
+            f'{site}/demo/data.txt',
+            f'{site}/demo-1.0.dist-info/METADATA',
+            f'{site}/demo-1.0.dist-info/RECORD',
+        ]
+
+    def test_uninstall_paths_recorded_bytecode(self, fs):
+        """A .pyc the RECORD lists is listed once, with the recorded files."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=[
+            ('demo/__init__.py', sha256_record(b'a = 1\n'), '6'),
+            ('demo/__init__.pyc', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/METADATA', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/RECORD', '', ''),
+        ])
+        fs.create_file(f'{site}/demo/__init__.pyc', contents=b'')
+        assert [str(path) for path in dist.uninstall_paths] == [
+            f'{site}/demo/__init__.py',
+            f'{site}/demo/__init__.pyc',
+            f'{site}/demo-1.0.dist-info/METADATA',
+            f'{site}/demo-1.0.dist-info/RECORD',
+        ]
+
+    def test_uninstall_paths_folder_listed_once(self, fs, monkeypatch):
+        """A folder of sources is listed once, the bytecode is found in the listing."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {
+            'demo/__init__.py': b'a = 1\n',
+            'demo/core.py': b'b = 2\n',
+            'demo/sub/deep.py': b'c = 3\n',
+        })
+        fs.create_file(f'{site}/demo/__init__.pyc', contents=b'')
+        fs.create_file(f'{site}/demo/__pycache__/core.cpython-311.pyc', contents=b'')
+        listed = []
+        stat_calls = []
+        original_iter = PathStr.iter_files
+        original_exists = PathStr.exists
+
+        def counting_iter(self, *args, **kwargs):
+            listed.append(str(self))
+            yield from original_iter(self, *args, **kwargs)
+
+        def counting_exists(self):
+            stat_calls.append(str(self))
+            return original_exists(self)
+
+        monkeypatch.setattr(PathStr, 'iter_files', counting_iter)
+        monkeypatch.setattr(PathStr, 'exists', counting_exists)
+        assert [str(path) for path in dist.uninstall_paths] == [
+            f'{site}/demo/__init__.py',
+            f'{site}/demo/core.py',
+            f'{site}/demo/sub/deep.py',
+            f'{site}/demo-1.0.dist-info/METADATA',
+            f'{site}/demo-1.0.dist-info/RECORD',
+            f'{site}/demo/__init__.pyc',
+            f'{site}/demo/__pycache__/core.cpython-311.pyc',
+        ]
+        assert sorted(listed) == sorted([
+            f'{site}/demo',
+            f'{site}/demo/__pycache__',
+            f'{site}/demo/sub',
+            f'{site}/demo/sub/__pycache__',
+        ])
+        # The existence of the bytecode is answered by the listing, no stat
+        assert stat_calls == []
+
+
 class TestFolderToDelete:
     def test_folder_to_delete(self, fs):
         """The directories holding a recorded file are listed, site-packages is not."""
@@ -150,6 +280,18 @@ class TestFolderToDelete:
         dist = create_dist(fs, {'demo/__init__.py': b'', TOOL: b''})
         fs.create_file(abs_path(fs, f'/env/{SCRIPTS_DIR}/other-tool'), contents=b'')
         assert abs_path(fs, f'/env/{SCRIPTS_DIR}') in [str(folder) for folder in dist.folder_to_delete]
+
+    def test_folder_outside_prefix(self, fs):
+        """A recorded path escaping the environment lists no directory to remove."""
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=[
+            ('demo/__init__.py', sha256_record(b'a = 1\n'), '6'),
+            (outside('../evil.txt'), sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/METADATA', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/RECORD', '', ''),
+        ])
+        assert sorted(str(folder) for folder in dist.folder_to_delete) == sorted([
+            f'{site}/demo', f'{site}/demo-1.0.dist-info'])
 
 
 class TestPrefix:
@@ -266,6 +408,34 @@ class TestUninstall:
         assert dist.uninstall() == (3, 2)
         assert list_files(site) == []
 
+    def test_uninstall_removes_bytecode(self, fs):
+        """The bytecode of every interpreter is removed with its source, the folders too."""
+        site = site_packages(fs)
+        cache = f'{site}/demo/__pycache__'
+        create_dist(fs, {'demo/__init__.py': b'a = 1\n'})
+        fs.create_file(f'{cache}/__init__.cpython-38.pyc', contents=b'')
+        fs.create_file(f'{cache}/__init__.cpython-311.pyc', contents=b'')
+        fs.create_file(f'{cache}/__init__.cpython-311.opt-1.pyc', contents=b'')
+        fs.create_file(f'{site}/demo/__init__.pyc', contents=b'')
+        assert DistInfo(f'{site}/demo-1.0.dist-info').uninstall() == (7, 3)
+        assert list_files(site) == []
+        assert list_folders(site) == []
+
+    def test_uninstall_keeps_bytecode_of_other_source(self, fs):
+        """A .pyc of an other source sharing __pycache__ is left."""
+        site = site_packages(fs)
+        cache = f'{site}/demo/__pycache__'
+        create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=[
+            ('demo/__init__.py', sha256_record(b'a = 1\n'), '6'),
+            ('demo-1.0.dist-info/METADATA', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/RECORD', '', ''),
+        ])
+        fs.create_file(f'{cache}/__init__.cpython-311.pyc', contents=b'')
+        fs.create_file(f'{cache}/other.cpython-311.pyc', contents=b'')
+        assert DistInfo(f'{site}/demo-1.0.dist-info').uninstall() == (4, 1)
+        assert list_files(site) == ['demo/__pycache__/other.cpython-311.pyc']
+        assert list_folders(site) == ['demo', 'demo/__pycache__']
+
     def test_uninstall_directory_entry(self, fs):
         """A RECORD row that is a directory is left to the directory removal."""
         site = site_packages(fs)
@@ -299,3 +469,70 @@ class TestUninstall:
             ('WARNING', 'Cannot uninstall demo: the RECORD lists no file')]
         assert list_files(site) == [
             'demo-1.0.dist-info/METADATA', 'demo-1.0.dist-info/RECORD', 'demo/__init__.py']
+
+    @pytest.mark.parametrize("content, reason", [
+        # A RECORD saved in another encoding
+        (b'demo/\xff.py,sha256=abc,1\n', "'utf-8' codec can't decode byte 0xff in position 5: invalid start byte"),
+        # A RECORD holding a NUL byte, no path of an installation has one
+        (b'demo/a\x00b.py,sha256=abc,1\n', 'line contains NUL'),
+    ])
+    def test_uninstall_unreadable_record(self, fs, content, reason):
+        """A RECORD that can not be read leaves every file of the distribution in place.
+
+        The records of other tools, and damaged ones, are not trusted: a
+        RECORD that does not parse is no file list, the removal is refused
+        like a distribution without a RECORD instead of removing a guess.
+        """
+        site = site_packages(fs)
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=False)
+        fs.create_file(f'{site}/demo-1.0.dist-info/RECORD', contents=content)
+        installed = list_files(abs_path(fs, '/env'))
+        with logger.mock_capture_writer() as capture:
+            assert dist.uninstall() is None
+        assert [(log['l'], log['m']) for log in capture.backend.logs] == [
+            ('WARNING', f'Cannot uninstall demo: the RECORD can not be read, {reason}')]
+        assert capture.fd.any_contains('the RECORD can not be read')
+        assert list_files(abs_path(fs, '/env')) == installed
+        assert list_files(site) == [
+            'demo-1.0.dist-info/METADATA',
+            'demo-1.0.dist-info/RECORD',
+            'demo/__init__.py',
+        ]
+
+    def test_uninstall_refuses_path_outside_environment(self, fs):
+        """A RECORD row escaping the environment is left, the rest is removed."""
+        site = site_packages(fs)
+        evil = abs_path(fs, '/evil.txt')
+        fs.create_file(evil, contents=b'evil\n')
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=[
+            ('demo/__init__.py', sha256_record(b'a = 1\n'), '6'),
+            (outside('../evil.txt'), sha256_record(b'evil\n'), '5'),
+            ('demo-1.0.dist-info/METADATA', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/RECORD', '', ''),
+        ])
+        with logger.mock_capture_writer() as capture:
+            assert dist.uninstall() == (3, 2)
+        assert [(log['l'], log['m']) for log in capture.backend.logs] == [
+            ('WARNING', f'Not removing {evil} of demo: outside of the environment {abs_path(fs, "/env")}')]
+        assert list_files(abs_path(fs, '/env')) == []
+        with open(evil, 'rb') as f:
+            assert f.read() == b'evil\n'
+
+    def test_uninstall_refuses_absolute_record_path(self, fs):
+        """A RECORD row with an absolute path is left."""
+        site = site_packages(fs)
+        keep = abs_path(fs, '/keep.txt')
+        fs.create_file(keep, contents=b'keep\n')
+        dist = create_dist(fs, {'demo/__init__.py': b'a = 1\n'}, record=[
+            ('demo/__init__.py', sha256_record(b'a = 1\n'), '6'),
+            (keep, sha256_record(b'keep\n'), '5'),
+            ('demo-1.0.dist-info/METADATA', sha256_record(b''), '0'),
+            ('demo-1.0.dist-info/RECORD', '', ''),
+        ])
+        with logger.mock_capture_writer() as capture:
+            assert dist.uninstall() == (3, 2)
+        assert [(log['l'], log['m']) for log in capture.backend.logs] == [
+            ('WARNING', f'Not removing {keep} of demo: outside of the environment {abs_path(fs, "/env")}')]
+        assert list_files(abs_path(fs, '/env')) == []
+        with open(keep, 'rb') as f:
+            assert f.read() == b'keep\n'

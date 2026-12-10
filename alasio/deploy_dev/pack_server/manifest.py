@@ -20,13 +20,16 @@ file as it is, without reading a field, filtering an entry or encoding a second
 copy of the bytes, so the object of a mirror is byte for byte the file of the
 disk. A list only the local side needs stays on the local side.
 
-The split is decided by the generator, once: a path with a segment that starts
-with '.' or '_' is private, everything else is published. The uploader and the
-cleaner read the list of their own file, they do not classify a path of their
-own, so the rule lives in one place only.
+The split is decided by the generator, once: a path below one of the folders
+this server writes for itself is private (PRIVATE_FOLDERS: the wheel cache and
+the two release trees), everything else is published. The rule is a list of
+folders and not a property of a name, so a file or a folder whose name happens
+to start with '.' or '_' inside a published tree is published as it is. The
+uploader and the cleaner read the list of their own file, they do not classify
+a path of their own, so the rule lives in one place only.
 
 The local record is also the record of what the cleanup of the run keeps: the
-workspace is cleaned by RepoBase.cleanup() against the same set of touched
+workspace is cleaned by RepoBase.cleanup.run() against the same set of touched
 files the two lists come from, so a cache entry survives the runs that still
 fetch it and goes away with the run that stops. Both files are written with the
 publication barrier, see repo.Repo.commit(): they name the version latest.pack
@@ -37,18 +40,20 @@ version, not the time of the last write: a run that changes nothing writes
 nothing, and the field keeps meaning "when this generation started". It is an
 audit value, no decision is taken from it.
 
-Usage:
-    from alasio.deploy_dev.pack_server.manifest import LocalManifest, Manifest
+The record is written by ManifestWriter, the step shared by the two servers
+(pack_server and git-over-cdn): it takes the split from the base, names the
+published files and the barrier, and writes both files of the record, so a
+workspace of either server carries a manifest.json and a .manifest.json. Each
+server supplies the file of the contract and its barrier; the rule of the lists
+lives here once.
 
-    files, private = base.repo_manifest()
-    Manifest.build(
-        channel='Author_Repo_master', version='3f2b9c1d', checksum='0a1b...',
-        files=files,
-    ).write('{workspace}/manifest.json')
-    LocalManifest.build(
-        channel='Author_Repo_master', version='3f2b9c1d', checksum='0a1b...',
-        private=private,
-    ).write('{workspace}/.manifest.json')
+Usage:
+    from alasio.deploy_dev.pack_server.manifest import ManifestWriter
+
+    ManifestWriter(
+        base,
+        latest=repo_latest,
+    ).run()
 """
 
 import time
@@ -58,6 +63,8 @@ import msgspec
 
 from alasio.ext.file.jsonfile import json_dumps
 from alasio.ext.path.atomic import atomic_read_bytes, atomic_write, is_tmp_file
+from alasio.ext.path.calc import subpath_to, to_posix
+from alasio.logger import logger
 
 # the file of the published contract in the workspace, and the object key of it
 # on a mirror: {Prefix}/{workspace}/manifest.json
@@ -83,20 +90,32 @@ MANIFEST_SCHEMA = 1
 # may change without touching the contract of a mirror
 LOCAL_MANIFEST_SCHEMA = 1
 
-# the first character of a path segment that marks the path as private: the
-# dot is the convention of a hidden folder on linux (shell glob, rsync, the
-# default view of a file manager), the underscore is the one this project used
-# before the cache was renamed, a leftover of it is private too
-PRIVATE_PREFIXES = ('.', '_')
+# the folders of a workspace that stay on the disk of the generator: the cache
+# of the downloaded wheels, and the wheel cache of the layout an older run wrote
+# (the underscore), plus the two release trees an operator copies. Only these
+# names are private, and only as the first segment of a path: a '.' or '_' name
+# deeper in a published tree is the name of a file of the version, and dropping
+# it from a mirror would lose a file a client may ask for. The folders are
+# written by repo_base (WHEEL_CACHE_FOLDER) and repo_export (REPO_DIR, DEP_DIR),
+# the test pins the three names against these values
+PRIVATE_FOLDERS = ('.wheel_cache', '_wheel_cache', '.repo', '.dep')
 
 
 def is_private_path(path):
     """
     Whether a workspace-relative path is kept off the mirror.
 
-    Only the segments below the workspace are looked at: the workspace name
-    itself is a single path component and never starts with '.' or '_', see
-    RepoBase.workspace.
+    The first segment of the path decides, against PRIVATE_FOLDERS: a path
+    below one of the folders the server writes for itself is private, anything
+    else is published, whatever the other segments are called. The rule is a
+    list of the folders of this server rather than a property of a name, so a
+    workspace or a tree whose name begins with '.' or '_' is not silently
+    dropped from a mirror, and a file of a version that begins that way is
+    still served.
+
+    The files of the record (MANIFEST_FILES) are not classified here:
+    split_paths() drops them before it asks, they are the record of the run and
+    not a file of it.
 
     Args:
         path (str): '/'-separated path relative to the workspace
@@ -104,7 +123,7 @@ def is_private_path(path):
     Returns:
         bool: True when the path is private
     """
-    return any(part.startswith(PRIVATE_PREFIXES) for part in path.split('/'))
+    return path.partition('/')[0] in PRIVATE_FOLDERS
 
 
 def is_temp_path(path):
@@ -246,6 +265,30 @@ class ManifestBase(msgspec.Struct):
         """
         return cls.decode(atomic_read_bytes(file))
 
+    def outcome(self, file):
+        """
+        What write() would do to one path: the bytes it would leave, and whether
+        the file changes.
+
+        The file on the disk is the base of the write only when it names the
+        same generation, see keep_from: the answer here is the one write() acts
+        on, so a plan that reports it cannot disagree with the write it plans.
+
+        Args:
+            file (str): Path of the manifest
+
+        Returns:
+            tuple[bytes, bool]: Content the file would hold, and True when
+                write() would replace the file
+        """
+        try:
+            current = atomic_read_bytes(file)
+        except FileNotFoundError:
+            current = None
+        self.keep_from(current)
+        data = self.dump()
+        return data, current != data
+
     def write(self, file):
         """
         Write the manifest to a file, unless the file already holds it.
@@ -262,13 +305,8 @@ class ManifestBase(msgspec.Struct):
             bool: True when the file was written, False when it already held
                 this manifest
         """
-        try:
-            current = atomic_read_bytes(file)
-        except FileNotFoundError:
-            current = None
-        self.keep_from(current)
-        data = self.dump()
-        if current == data:
+        data, written = self.outcome(file)
+        if not written:
             return False
         atomic_write(file, data)
         return True
@@ -413,3 +451,166 @@ class LocalManifest(ManifestBase):
                 schema, see _decode
         """
         return _decode(data, cls, LOCAL_MANIFEST_SCHEMA)
+
+
+def _relative_to(workspace, file):
+    """
+    The path of a file relative to the workspace, '/'-separated.
+
+    Args:
+        workspace (str | PathStr): Folder of the channel
+        file (str | PathStr): File below it
+
+    Returns:
+        str: Path relative to the workspace
+
+    Raises:
+        ValueError: If the file is not below the workspace
+    """
+    relative = subpath_to(to_posix(str(file)), to_posix(str(workspace)))
+    if not relative:
+        raise ValueError(f'"{file}" is not a file below the workspace "{workspace}"')
+    return relative
+
+
+class ManifestWriter:
+    """
+    Write the record of one generation: {workspace}/manifest.json and
+    {workspace}/.manifest.json, both of them, for both servers.
+
+    The shape of a record is fixed, so the writer takes no path for it:
+    pack_server's barrier is packrepo/latest.pack and git-over-cdn's is
+    latest.json, but the two files that name the generation are the same two in
+    both workspaces.
+
+    - manifest.json is the published contract: the files a mirror serves, the
+      barrier included, the contract itself never;
+    - .manifest.json is the local record: the files of the workspace that stay
+      off the mirror, e.g. the wheel cache of pack_server. A server without such
+      a file writes an empty list, which is the honest answer: this generation
+      keeps nothing back.
+
+    The dot name makes the local record private, and split_paths() drops both
+    files from the published half, so a mirror never receives the local record.
+
+    The barrier is the one argument besides the workspace: the flow that owns
+    that step is the only one that knows it, and the record must name exactly
+    the barrier it published. The published and private halves come from
+    base.repo_manifest(), the same set the cleanup of the base keeps, so the
+    record and the cleanup cannot drift apart.
+
+    Attributes:
+        file (PathStr): The published contract, {workspace}/manifest.json
+        local_file (PathStr): The local record, {workspace}/.manifest.json
+        manifest (Manifest): The contract written by run(), None until then
+        local_manifest (LocalManifest): The local record written by run(), None
+            until then
+    """
+
+    def __init__(self, base, latest):
+        """
+        Args:
+            base (RepoBase | GitOverCdnBase): The workspace, its touch record,
+                and the split of the run (repo_manifest())
+            latest (LatestRecord): The barrier of the generation, a RepoLatest:
+                its version and checksum are the identity of the contract, and
+                its file is the barrier a mirror serves. Named by the contract
+                whether or not the barrier step has touched it yet:
+                git-over-cdn writes the contract before the barrier, pack_server
+                after it
+        """
+        self.base = base
+        self.latest = latest
+        # both files of the record are fixed: the names are the ones
+        # split_paths() drops from the published half, and the workspace is the
+        # one place a reader of either server looks for them
+        self.file = base.workspace.joinpath(MANIFEST_FILE)
+        self.local_file = base.workspace.joinpath(LOCAL_MANIFEST_FILE)
+        # the files written by run(), None until then
+        self.manifest = None
+        self.local_manifest = None
+
+    def build(self):
+        """
+        Build the two records of the run, and write nothing.
+
+        The published list is the one of base.repo_manifest(), the same set the
+        cleanup of the run keeps: every published file, the barrier included,
+        and the contract itself never. The barrier is named whether or not its
+        step has touched it yet, so the contract of a generation is complete
+        the moment it lands.
+
+        Returns:
+            tuple[LocalManifest, Manifest]: The local record and the published
+                contract, in the order run() writes them
+
+        Raises:
+            ValueError: If the barrier is not below the workspace
+        """
+        workspace = self.base.workspace
+        barrier = _relative_to(workspace, self.latest.file)
+
+        published, private = self.base.repo_manifest()
+        # the contract never names itself: it is the record of the generation,
+        # not a file of it. split_paths() already keeps both record files out of
+        # the published half, and this line is the same invariant where the
+        # contract is built
+        files = [path for path in published if path != MANIFEST_FILE]
+        # the barrier is named whether or not its step touched it yet: a client
+        # of the generation must find it, and its bytes are what the checksum
+        # names
+        if barrier not in files:
+            files.append(barrier)
+
+        local = LocalManifest.build(
+            channel=workspace.name,
+            version=self.latest.version,
+            checksum=self.latest.checksum,
+            private=private,
+        )
+        manifest = Manifest.build(
+            channel=workspace.name,
+            version=self.latest.version,
+            checksum=self.latest.checksum,
+            files=files,
+        )
+        return local, manifest
+
+    def run(self):
+        """
+        Write the record of the run.
+
+        The local record goes first, the published contract last: the file a
+        mirror serves is the last file of the record to land on the disk. Every
+        file written is touched, so the cleanup of the base keeps it whether
+        the write changed the file or found it current.
+
+        Returns:
+            Manifest: The published contract written
+
+        Raises:
+            ValueError: If the barrier is not below the workspace
+            OSError: If a file cannot be written
+        """
+        workspace = self.base.workspace
+        local, manifest = self.build()
+        local_written = local.write(self.local_file)
+        self.base.touch(self.local_file)
+        self.local_manifest = local
+
+        written = manifest.write(self.file)
+        self.base.touch(self.file)
+        self.manifest = manifest
+
+        logger.info(
+            f'Manifest of "{workspace.name}": version={manifest.version}, '
+            f'{len(manifest.files)} files, {len(local.private)} private')
+        if local_written:
+            logger.info(f'Write local manifest: "{self.local_file}"')
+        else:
+            logger.info(f'Local manifest exists, skipped: "{self.local_file}"')
+        if written:
+            logger.info(f'Write manifest: "{self.file}"')
+        else:
+            logger.info(f'Manifest exists, skipped: "{self.file}"')
+        return manifest

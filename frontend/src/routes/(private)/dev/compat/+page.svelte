@@ -1,6 +1,8 @@
 <script lang="ts">
   import * as Card from "$lib/components/ui/card";
-  import { ScrollArea } from "$lib/components/ui/scroll-area";
+  import { ScrollAreaOnBackground } from "$lib/components/ui/scroll-area";
+  import { cardWidth } from "$lib/use/cardWidth.svelte";
+  import { elementSize } from "$lib/use/size.svelte";
   import { cn } from "$lib/utils.js";
 
   type $props = {
@@ -8,6 +10,10 @@
   };
 
   let { class: className }: $props = $props();
+
+  // the width of the cards follows the config pages, see cardWidth()
+  let containerSize = $state({ width: 0, height: 0 });
+  const cardClass = $derived(cardWidth(containerSize.width));
 
   // Test states
   let transformSupported = $state(false);
@@ -35,20 +41,20 @@
   });
 </script>
 
-<div class="h-full w-full overflow-auto p-4">
-  <div class={cn("w-full space-y-4", className)}>
+<ScrollAreaOnBackground>
+  <div class={cn("w-full space-y-4 px-2.5 py-4", className)} use:elementSize={containerSize}>
     <!--
       No page title here: the layout header already shows the entry's label
       ("Browser Compatibility"), so a heading would repeat it. The intro keeps
       only what the header does not say.
     -->
-    <div class="space-y-2">
+    <div class={cn("mx-auto space-y-2", cardClass)}>
       <p class="text-muted-foreground">Testing PostCSS polyfills for Tailwind v4 backwards compatibility</p>
       <div class="text-sm text-muted-foreground">Target: Chrome 99+, Safari 15.5+, iOS Safari 16.1+</div>
     </div>
 
     <!-- Feature Support Status -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>Native Browser Support Detection</Card.Title>
       </Card.Header>
@@ -89,7 +95,7 @@
     </Card.Root>
 
     <!-- Test 1: Transform Shortcuts -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>1. Transform Shortcuts</Card.Title>
         <Card.Description>
@@ -141,27 +147,27 @@
     </Card.Root>
 
     <!-- Test 2: Modern Color Functions (OKLAB) -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>2. OKLAB Color Space</Card.Title>
-        <Card.Description>Testing oklab() color function (pre-computed for older browsers)</Card.Description>
+        <Card.Description>Testing oklab() color function (compiled to rgb() for older browsers)</Card.Description>
       </Card.Header>
       <Card.Content>
         <div class="grid grid-cols-2 gap-4 md:grid-cols-4">
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: oklab(0.65 0.15 0.1);"></div>
+            <div class="swatch-oklab-1 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">oklab(0.65 0.15 0.1)</code>
           </div>
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: oklab(0.5 -0.1 0.15);"></div>
+            <div class="swatch-oklab-2 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">oklab(0.5 -0.1 0.15)</code>
           </div>
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: oklab(0.7 0.2 -0.15);"></div>
+            <div class="swatch-oklab-3 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">oklab(0.7 0.2 -0.15)</code>
           </div>
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: oklab(0.45 -0.15 -0.1);"></div>
+            <div class="swatch-oklab-4 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">oklab(0.45 -0.15 -0.1)</code>
           </div>
         </div>
@@ -169,30 +175,29 @@
     </Card.Root>
 
     <!-- Test 3: Color Mix -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>3. color-mix() Function</Card.Title>
-        <Card.Description>Testing color-mix() with CSS variables (pre-computed for older browsers)</Card.Description>
+        <Card.Description>
+          Testing color-mix() with static colors (compiled to rgb() for older browsers)
+        </Card.Description>
       </Card.Header>
       <Card.Content>
         <div class="grid grid-cols-2 gap-4 md:grid-cols-4">
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: color-mix(in srgb, red, blue);"></div>
+            <div class="swatch-mix-1 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">color-mix(in srgb, red, blue)</code>
           </div>
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: color-mix(in srgb, green 70%, yellow);"></div>
+            <div class="swatch-mix-2 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">color-mix(in srgb, green 70%, yellow)</code>
           </div>
           <div class="space-y-2">
-            <div class="h-20 rounded-lg shadow-md" style="background: color-mix(in srgb, purple, white 50%);"></div>
+            <div class="swatch-mix-3 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">color-mix(in srgb, purple, white 50%)</code>
           </div>
           <div class="space-y-2">
-            <div
-              class="h-20 rounded-lg shadow-md"
-              style="background: color-mix(in srgb, orange, transparent 30%);"
-            ></div>
+            <div class="swatch-mix-4 h-20 rounded-lg shadow-md"></div>
             <code class="block text-xs">color-mix(in srgb, orange, transparent 30%)</code>
           </div>
         </div>
@@ -200,7 +205,7 @@
     </Card.Root>
 
     <!-- Test 4: Gradient with Colorspace -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>4. Gradients with Color Space</Card.Title>
         <Card.Description>Testing gradients (colorspace removed for older browsers)</Card.Description>
@@ -227,7 +232,7 @@
     </Card.Root>
 
     <!-- Test 5: CSS Nesting & Dark Mode -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>5. CSS Nesting (Dark Mode)</Card.Title>
         <Card.Description>Testing nested CSS used by dark: variant (polyfilled for older browsers)</Card.Description>
@@ -254,11 +259,27 @@
             </div>
           </div>
         </div>
+
+        <div class="mt-4 grid grid-cols-2 gap-4">
+          <div class="space-y-2">
+            <div class="text-sm font-medium">Nested Rule</div>
+            <div class="nest-probe rounded-lg p-4">
+              <div class="nest-probe-child h-10 rounded"></div>
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <div class="text-sm font-medium">Flat Rule (Reference)</div>
+            <div class="rounded-lg bg-violet-500 p-4">
+              <div class="nest-oracle-child h-10 rounded"></div>
+            </div>
+          </div>
+        </div>
       </Card.Content>
     </Card.Root>
 
     <!-- Test 6: Media Query Range Syntax -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>6. Media Query Range Syntax</Card.Title>
         <Card.Description>
@@ -284,14 +305,14 @@
     </Card.Root>
 
     <!-- Test 7: CSS Variables with Empty Fallbacks -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>7. CSS Variable Fallbacks</Card.Title>
         <Card.Description>Testing CSS variables with empty fallbacks (space added for older browsers)</Card.Description>
       </Card.Header>
       <Card.Content>
         <div class="space-y-2">
-          <div class="rounded-lg border p-4" style="background: var(--test-undefined-color, #8b5cf6);">
+          <div class="var-fallback-probe rounded-lg border p-4">
             <p class="font-medium text-white">Fallback Color Test</p>
             <code class="text-xs text-white/80">var(--test-undefined-color, #8b5cf6)</code>
           </div>
@@ -303,7 +324,7 @@
     </Card.Root>
 
     <!-- Test 8: Tailwind Opacity Modifiers (Color-Mix Polyfill) -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>8. Tailwind Opacity Modifiers (color-mix polyfill)</Card.Title>
         <Card.Description>
@@ -461,7 +482,7 @@
     </Card.Root>
 
     <!-- Test 9: Complex Combined Test -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>9. Combined Features Test</Card.Title>
         <Card.Description>Testing multiple polyfilled features together</Card.Description>
@@ -469,12 +490,10 @@
       <Card.Content>
         <div class="grid grid-cols-2 gap-4 md:grid-cols-4">
           <div
-            class="h-32 cursor-pointer rounded-lg shadow-lg transition-all hover:scale-110 hover:rotate-3"
-            style="background: linear-gradient(135deg, color-mix(in srgb, blue, purple) 0%, color-mix(in srgb, purple, pink) 100%);"
+            class="swatch-gradient-mix h-32 cursor-pointer rounded-lg shadow-lg transition-all hover:scale-110 hover:rotate-3"
           ></div>
           <div
-            class="h-32 cursor-pointer rounded-lg shadow-lg transition-all hover:scale-110 hover:-rotate-3"
-            style="background: linear-gradient(135deg, oklab(0.7 0.15 0.1) 0%, oklab(0.5 0.2 -0.1) 100%);"
+            class="swatch-gradient-oklab h-32 cursor-pointer rounded-lg shadow-lg transition-all hover:scale-110 hover:-rotate-3"
           ></div>
           <div
             class="h-32 cursor-pointer rounded-lg bg-linear-to-br from-green-400 to-blue-500 shadow-lg transition-all hover:scale-110 hover:rotate-6"
@@ -490,7 +509,7 @@
     </Card.Root>
 
     <!-- Browser Info -->
-    <Card.Root>
+    <Card.Root class={cn("mx-auto", cardClass)}>
       <Card.Header>
         <Card.Title>Browser Information</Card.Title>
       </Card.Header>
@@ -511,7 +530,7 @@
     </Card.Root>
 
     <!-- Instructions -->
-    <Card.Root class="border-blue-500/50 bg-blue-50 dark:bg-blue-950/30">
+    <Card.Root class={cn("mx-auto border-blue-500/50 bg-blue-50 dark:bg-blue-950/30", cardClass)}>
       <Card.Header>
         <Card.Title class="text-blue-900 dark:text-blue-100">Testing Instructions</Card.Title>
       </Card.Header>
@@ -529,4 +548,80 @@
       </Card.Content>
     </Card.Root>
   </div>
-</div>
+</ScrollAreaOnBackground>
+
+<style>
+  /*
+    These swatches must be declared in a stylesheet, not in an inline `style`
+    attribute: PostCSS only rewrites the CSS it compiles, so an inline
+    `oklab()` or `color-mix()` reaches Chromium 108 unchanged. The engine then
+    drops the declaration at computed-value time and the swatch renders
+    transparent, which is exactly the bug this page exists to catch.
+  */
+  .swatch-oklab-1 {
+    background: oklab(0.65 0.15 0.1);
+  }
+
+  .swatch-oklab-2 {
+    background: oklab(0.5 -0.1 0.15);
+  }
+
+  .swatch-oklab-3 {
+    background: oklab(0.7 0.2 -0.15);
+  }
+
+  .swatch-oklab-4 {
+    background: oklab(0.45 -0.15 -0.1);
+  }
+
+  .swatch-mix-1 {
+    background: color-mix(in srgb, red, blue);
+  }
+
+  .swatch-mix-2 {
+    background: color-mix(in srgb, green 70%, yellow);
+  }
+
+  .swatch-mix-3 {
+    background: color-mix(in srgb, purple, white 50%);
+  }
+
+  .swatch-mix-4 {
+    background: color-mix(in srgb, orange, transparent 30%);
+  }
+
+  .swatch-gradient-mix {
+    background: linear-gradient(135deg, color-mix(in srgb, blue, purple) 0%, color-mix(in srgb, purple, pink) 100%);
+  }
+
+  .swatch-gradient-oklab {
+    background: linear-gradient(135deg, oklab(0.7 0.15 0.1) 0%, oklab(0.5 0.2 -0.1) 100%);
+  }
+
+  /*
+    Nesting: the child of `.nest-probe` is painted by a rule written with `&`,
+    the child of `.nest-oracle-child` by a flat rule of the same color. Chromium
+    108 does not understand nested CSS, so without the polyfill the first child
+    paints nothing while the second still paints; the real-browser check
+    compares the two.
+  */
+  .nest-probe {
+    background: #8b5cf6;
+    & .nest-probe-child {
+      background: #f59e0b;
+    }
+  }
+
+  .nest-oracle-child {
+    background: #f59e0b;
+  }
+
+  /*
+    An undefined variable must fall back to the declared color. The declaration
+    lives in a stylesheet and not in a `style` attribute: PostCSS only rewrites
+    the CSS it compiles, and this page exists to test what it produces.
+  */
+  .var-fallback-probe {
+    background: var(--test-undefined-color, #8b5cf6);
+  }
+</style>

@@ -1,15 +1,16 @@
 import datetime as d
-import os
 import threading
 
 import pytest
+from msgspec.msgpack import encode as msgpack_encode
 
 from alasio.config.alasio.group_proxy import GroupProxy
 from alasio.config.base import AlasioConfigBase, config_access
 from alasio.config.const import DataInconsistent
 from alasio.config.entry.model import ConfigSetEvent
-from alasio.db.conn import SQLITE_POOL
-from alasio.ext import env
+from alasio.config.repair.core import ConfigRepair
+from alasio.config.table.config import AlasioConfigTable, ConfigRow
+from alasio.config.table.key import AlasioKeyTable
 from alasio.logger import logger
 
 
@@ -380,28 +381,6 @@ class TestConfigEdgeCases:
         with pytest.raises(TaskStop, match='Custom stop message'):
             AlasioConfigBase.task_stop('Custom stop message')
 
-    def test_empty_config_name_creates_file(self, example_mod, monkeypatch):
-        """Test config with empty name works as a base config"""
-        # an empty name maps to <PROJECT_ROOT>/config/.db, point the project
-        # root at temp/ so the database does not land in a real project root
-        root = env.ALASIO_TEMP.joinpath(f'config_empty_name_{os.getpid()}')
-        monkeypatch.setattr(env, 'PROJECT_ROOT', root)
-
-        class EmptyNameConfig(AlasioConfigBase):
-            entry = example_mod.entry
-            Scheduler: "scheduler.Scheduler"
-
-        try:
-            cfg = EmptyNameConfig('', task='')
-            # Should not crash
-            assert cfg.config_name == ''
-            assert cfg.task == ''
-        finally:
-            # release the pooled connection, then the temp folder can be
-            # removed on Windows
-            SQLITE_POOL.delete_file(root.joinpath('config/.db'))
-            root.folder_rmtree()
-
     def test_release_method(self, config):
         """Test release clears internal state"""
         config.auto_save = False
@@ -670,3 +649,406 @@ class TestSaveBroadcast:
 
             assert bridge.sent == []
             assert capture.fd.any_contains('Failed to save config')
+
+
+class TestRepairAtTaskStart:
+    """
+    Test suite for the repair a worker runs at its first task start
+
+    The values a task holds are the ones a pass writes, so the repair runs in a
+    thread beside the task instead of holding its start. It validates every row
+    of the config from the snapshot the worker already read, writes back what a
+    reader would fall back on, and never deletes or compacts: those are the
+    jobs of the background sweep. One pass per process is enough: a later task
+    start reads the same fallback value the read path already gives it.
+
+    The pass starts only when the scheduler asks for it explicitly, so binding
+    a task and constructing a config are read only; the worker itself is built
+    on that request as well. A config that records another mod is not repaired:
+    its rows were written by that mod, and the models of this one must not
+    rewrite them.
+    """
+
+    TEST_CONFIG_NAME = ':memory:'
+
+    @pytest.fixture
+    def config(self, example_mod):
+        """A config with no task yet: the constructor binds but never repairs"""
+
+        class MyConfig(AlasioConfigBase):
+            entry = example_mod.entry
+            Scheduler: "scheduler.Scheduler"
+
+        return MyConfig(self.TEST_CONFIG_NAME, task='')
+
+    def table(self):
+        return AlasioConfigTable(self.TEST_CONFIG_NAME)
+
+    def put(self, task, group, value):
+        """Store one row as the read path would find it"""
+        self.table().upsert_row(
+            ConfigRow(task=task, group=group, value=value),
+            conflicts=('task', 'group'), updates='value')
+
+    def get(self, task, group):
+        """The stored bytes of one row, or None"""
+        row = self.table().select_one(task=task, group=group)
+        return None if row is None else row.value
+
+    @staticmethod
+    def wait(config):
+        """Wait for the pass the last request_repair() started"""
+        assert config._repair.wait(timeout=10)
+
+    def test_a_broken_row_is_repaired_after_the_task_started(self, config):
+        """The task reads the value the pass writes, the write-back follows"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        config.init_task('Main')
+        # The task holds the value a pass would write, so it does not wait
+        assert config.Scheduler.Enable is False
+        config.request_repair()
+        self.wait(config)
+
+        assert self.get('Main', 'Scheduler') == b'\x80'
+
+    def test_a_valid_row_is_not_rewritten(self, config):
+        """A row already stored the way its model writes it needs no lock"""
+        stored = msgpack_encode({})
+        self.put('Main', 'Scheduler', stored)
+        statements = []
+        with self.table().cursor() as c:
+            # The cursor goes back to the pool before the pass runs: an
+            # in-memory database exists once per connection
+            c.connection.set_trace_callback(statements.append)
+            conn = c.connection
+        try:
+            config.init_task('Main')
+            config.request_repair()
+            self.wait(config)
+        finally:
+            conn.set_trace_callback(None)
+
+        assert self.get('Main', 'Scheduler') == stored
+        writes = [
+            sql for sql in statements
+            if sql.lstrip().upper().startswith(('UPDATE', 'DELETE', 'BEGIN'))
+        ]
+        assert writes == []
+
+    def test_an_older_row_is_not_compacted(self, config):
+        """An entry the model does not declare is the sweep's job, not the task's"""
+        stored = msgpack_encode({'Enable': True, 'NoSuchArg': 9})
+        self.put('Main', 'Scheduler', stored)
+
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        assert config.Scheduler.Enable is True
+        assert self.get('Main', 'Scheduler') == stored
+
+    def test_a_row_without_defaults_is_left_alone(self, config, monkeypatch):
+        """The model cannot build a value, so there is nothing to write"""
+        import msgspec
+
+        class Required(msgspec.Struct):
+            Must: str
+
+        real = config.mod.get_group_model
+        monkeypatch.setattr(
+            config.mod, 'get_group_model',
+            lambda file, cls: Required if cls == 'SchedulerUedit' else real(file, cls))
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_repair()
+            self.wait(config)
+
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+        assert capture.fd.any_contains('cannot be default constructed')
+        assert capture.fd.any_contains(
+            'Config data repair failed at ":memory:" Main.Scheduler')
+
+    def test_an_empty_row_without_defaults_is_not_checked(self, config, monkeypatch):
+        """A reset row is the same setting as no row, and no row is not checked"""
+        import msgspec
+
+        class Required(msgspec.Struct):
+            Must: str
+
+        real = config.mod.get_group_model
+        monkeypatch.setattr(
+            config.mod, 'get_group_model',
+            lambda file, cls: Required if cls == 'SchedulerUedit' else real(file, cls))
+        self.put('Main', 'Scheduler', b'\x80')
+
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_repair()
+            self.wait(config)
+
+        assert self.get('Main', 'Scheduler') == b'\x80'
+        # The read path still says the group cannot be built; the pass is silent
+        assert capture.fd.any_contains('cannot be default constructed')
+        assert not capture.fd.any_contains('Config data repair failed')
+
+    def test_the_pass_runs_off_the_task_start(self, config, monkeypatch):
+        """The explicit request returns while the pass is still running"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        entered = threading.Event()
+        leave = threading.Event()
+        real_run = ConfigRepair.run
+
+        def run(self, rows=None):
+            entered.set()
+            leave.wait(timeout=10)
+            return real_run(self, rows)
+
+        monkeypatch.setattr(ConfigRepair, 'run', run)
+
+        config.init_task('Main')
+        config.request_repair()
+        assert entered.wait(timeout=10)
+        # The pass has not written yet, the task has already started
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+
+        leave.set()
+        self.wait(config)
+        assert self.get('Main', 'Scheduler') == b'\x80'
+
+    def test_a_release_does_not_empty_the_snapshot_of_a_running_pass(self, config, monkeypatch):
+        """The scheduler releases the config right after the task start"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        entered = threading.Event()
+        leave = threading.Event()
+        seen = []
+        real_run = ConfigRepair.run
+
+        def run(self, rows=None):
+            entered.set()
+            assert leave.wait(timeout=10)
+            # Read the snapshot only now, after the release below
+            seen.append(dict(rows))
+            return real_run(self, rows)
+
+        monkeypatch.setattr(ConfigRepair, 'run', run)
+
+        config.init_task('Main')
+        config.request_repair()
+        assert entered.wait(timeout=10)
+        # What _wait_future() does when the task is not due yet
+        config.release()
+        leave.set()
+        self.wait(config)
+
+        assert seen == [{('Main', 'Scheduler'): b'not_msgpack_data'}]
+        assert self.get('Main', 'Scheduler') == b'\x80'
+
+    def test_a_release_during_the_scan_does_not_truncate_the_pass(self, config, monkeypatch):
+        """A release between counting the rows and reading them keeps every row"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        real_get = config.mod.get_repair_refs
+
+        def get_repair_refs():
+            # prepare() has already counted the rows and is about to read them:
+            # this is the second half of the window a release can hit
+            config.release()
+            return real_get()
+
+        monkeypatch.setattr(config.mod, 'get_repair_refs', get_repair_refs)
+
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        assert self.get('Main', 'Scheduler') == b'\x80'
+
+    def test_a_config_of_another_mod_is_not_repaired(self, config):
+        """A config that records another mod is not ours to rewrite"""
+        AlasioKeyTable(self.TEST_CONFIG_NAME).mod_set('another_mod')
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_repair()
+
+        # The task still binds with the fallback of this mod's model, only the
+        # write-back is not ours to run
+        assert config.Scheduler.Enable is False
+        # The pass is never built, so the row keeps the bytes of the other mod
+        assert config._repair is None
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+        assert capture.fd.any_contains(
+            'Loading config=":memory:" mod="another_mod" as mod="example_mod", '
+            'maybe wrong config? Config data repair is skipped for it.')
+
+    def test_the_mod_check_is_cached_until_the_table_is_released(self, config):
+        """The key table is read once per load, not on every repair request"""
+        config.init_task('Main')
+        assert config._mod_mismatch is False
+
+        # The record changes behind the loaded cache: the answer belongs to the
+        # load, so it stays False until release() drops it with the table
+        AlasioKeyTable(self.TEST_CONFIG_NAME).mod_set('another_mod')
+        assert config._mod_mismatch is False
+
+        config.release()
+        config.init_task('Main')
+        assert config._mod_mismatch is True
+
+    def test_a_failed_pass_does_not_block_the_task(self, config, monkeypatch):
+        """A repair that raises is a warning: the task starts anyway"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        def explode(self, rows=None):
+            raise RuntimeError('database is locked')
+
+        monkeypatch.setattr(ConfigRepair, 'run', explode)
+
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_repair()
+            self.wait(config)
+
+        assert config.Scheduler.Enable is False
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+        assert capture.fd.any_contains(
+            'Config data repair failed at ":memory:": database is locked')
+
+    def test_the_second_task_start_does_not_repair_again(self, config, monkeypatch):
+        """One pass per worker process: a later start runs nothing"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+        passes = []
+        real_run = ConfigRepair.run
+
+        def run(self, rows=None):
+            passes.append(dict(rows))
+            return real_run(self, rows)
+
+        monkeypatch.setattr(ConfigRepair, 'run', run)
+
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+        assert passes == [{('Main', 'Scheduler'): b'not_msgpack_data'}]
+        assert self.get('Main', 'Scheduler') == b'\x80'
+
+        # Even a snapshot read again does not start a second pass
+        config.release()
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+        assert len(passes) == 1
+
+    def test_a_row_broken_after_the_pass_still_reads_as_the_fallback(self, config):
+        """A later break is answered by the read path, not by another pass"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        # Someone stores a value this process will never judge
+        self.put('Main', 'Scheduler', b'still_not_msgpack')
+        config.release()
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        # The task gets the same value a repair would have written, and the
+        # row is left as it is: a second pass is the sweep's job
+        assert config.Scheduler.Enable is False
+        assert self.get('Main', 'Scheduler') == b'still_not_msgpack'
+
+    def test_a_started_pass_answers_without_the_lock(self, config):
+        """A task switch must not wait for the pass that is still running"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        lock = config._repair._lock
+        assert lock.acquire(timeout=5)
+        try:
+            # The lock is held here, so a request that needed it would block:
+            # the started flag alone answers, and it only ever goes one way
+            answered = threading.Event()
+
+            def request():
+                config.request_repair()
+                answered.set()
+
+            caller = threading.Thread(target=request)
+            caller.start()
+            assert answered.wait(timeout=5)
+            caller.join(timeout=5)
+            assert not caller.is_alive()
+            # The answer was "no pass", nothing was started again
+            assert config._repair._thread is None
+        finally:
+            lock.release()
+
+    def test_the_worker_keeps_no_copy_of_the_settings(self, config):
+        """The snapshot lives in the thread, which is gone when the pass ends"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        config.init_task('Main')
+        config.request_repair()
+        self.wait(config)
+
+        assert config._repair._started is True
+        assert config._repair._thread is None
+        assert not any(isinstance(value, bytes) for value in vars(config._repair).values())
+
+    def test_init_task_is_bind_only(self, config):
+        """Binding a task reads the rows, it does not hand them to a pass"""
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        config.init_task('Main')
+
+        assert config._repair is None
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+
+    def test_the_constructor_does_not_repair(self, example_mod):
+        """A config without a task only binds: construction must not write"""
+
+        class MyConfig(AlasioConfigBase):
+            entry = example_mod.entry
+            Scheduler: "scheduler.Scheduler"
+
+        config = MyConfig(self.TEST_CONFIG_NAME, task='')
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        assert config._repair is None
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+
+    def test_construction_with_a_task_does_not_repair(self, example_mod):
+        """A config constructed with a task, as a dev tool does, must not write"""
+
+        class MyConfig(AlasioConfigBase):
+            entry = example_mod.entry
+            Scheduler: "scheduler.Scheduler"
+
+        self.put('Main', 'Scheduler', b'not_msgpack_data')
+
+        config = MyConfig(self.TEST_CONFIG_NAME, task='Main')
+
+        assert config.task == 'Main'
+        assert config._repair is None
+        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+
+    def test_a_template_config_is_not_repaired(self, example_mod):
+        """A template config is read only, even when the explicit call arrives"""
+
+        class MyConfig(AlasioConfigBase):
+            entry = example_mod.entry
+            Scheduler: "scheduler.Scheduler"
+
+        config = MyConfig('template_repair_test', task='Main')
+        config.request_repair()
+
+        assert config._repair is None

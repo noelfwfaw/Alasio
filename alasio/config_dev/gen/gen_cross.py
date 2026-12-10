@@ -478,7 +478,9 @@ class CrossNavGenerator:
     def tasks_data(self):
         out = {}
         if self.alasio:
-            out = self.alasio.tasks_data
+            # copy, the tasks of this mod are added below: the dict of the
+            # library is its own cache, shared by every mod of the process
+            out = dict(self.alasio.tasks_data)
         for config in self.dict_nav_config.values():
             for task_name, task_data in config.tasks_data.items():
                 # task name must be unique
@@ -593,6 +595,45 @@ class CrossNavGenerator:
 
         return out
 
+    @cached_property
+    def dict_intask_group(self):
+        """
+        The groups of each task, read from the groups bound to the task itself.
+
+        A plain dict, not a defaultdict: a caller that looks up a task which is
+        not in the mod must get a KeyError it can report, instead of an empty
+        set that reads as a task without groups.
+
+        Returns:
+            dict[str, set[str]]:
+                key: task_name
+                value: A set of group name in task
+        """
+
+        def iter_model_data():
+            if self.alasio:
+                yield from deep_iter_depth2(self.alasio.model_data)
+            yield from deep_iter_depth2(self.model_data)
+
+        out = {}
+        for task_name, group_name, ref in iter_model_data():
+            # drop _global_bind
+            if task_name.startswith('_'):
+                continue
+            # the task exists even when every group of it comes from another
+            # task: a task without own group is an empty set, not an unknown task
+            group_set = out.setdefault(task_name, set())
+            try:
+                task = ref['task']
+            except KeyError:
+                # this shouldn't happen, because ref is generated
+                raise DefinitionError(f'Group ref of {task_name}.{group_name} does not have "task": {ref}')
+            if task_name != task:
+                # skip cross task ref
+                continue
+            group_set.add(group_name)
+        return out
+
     """
     Generate {nav}_config.json
     """
@@ -683,13 +724,27 @@ class CrossNavGenerator:
 
                         row.update(arg.to_dict())
                         args[arg_name] = row
-                        # arg data post-process
+                        # arg data post-process: the value and the option list stay
+                        # one line each
                         for key in ['value', 'option']:
                             if key in row:
                                 row[key] = NoIndent(row[key])
                         option_dict = row.get('option_dict')
                         if option_dict:
                             row['option_dict'] = {k: NoIndent(v) for k, v in option_dict.items()}
+                        levels = row.get('levels')
+                        if levels:
+                            # A level table holds a table entry per line (NoIndent,
+                            # its key and its candidates stay together): the table
+                            # of a research filter has a hundred of them, one
+                            # object per entry on four lines is unreadable
+                            row['levels'] = [
+                                {
+                                    'name': level['name'],
+                                    'option': [NoIndent(entry) for entry in level['option']],
+                                }
+                                for level in levels
+                            ]
                     # add args
                     for arg_name, row in args.items():
                         deep_set(out, keys=[card_name, group_name, arg_name], value=row)

@@ -1,13 +1,139 @@
 from typing import Dict, List, Literal, Union
 
+import yaml
 from msgspec import Meta, Struct, field
 from typing_extensions import Annotated
 
 from alasio.deploy_dev.pack_server.gate import check_run_dir
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import YamlConfig
+from alasio.ext.file.yamlfile import yaml_loads
+from alasio.ext.path.atomic import atomic_read_bytes
 from alasio.ext.path.validate import validate_filename, validate_resolve_filepath
 from alasio.logger import logger
+
+# folder of the config files of a run directory, the folder of every server
+CONFIG_FOLDER = 'config'
+
+# the prefix of the template files of the config folder: template.yaml of the
+# pack server, template_git.yaml of the git-over-cdn server. A template is the
+# file the operator copies and fills, no template is a config itself
+TEMPLATE_PREFIX = 'template'
+
+# the value of the Type field of a config: the server that runs the file
+ConfigType = Literal['pack', 'git']
+
+# every value of ConfigType in runtime form. The readers accept a Type only when
+# it is in here, and a test pins this tuple to the Literal above
+CONFIG_TYPES = ('pack', 'git')
+
+# the two steps of a run of one config, in the order a run does them: the
+# workspace is generated, then its generation is published. `--action` runs one
+# of them alone, `--dry-run` plans one of them alone. There is no "plan both":
+# the upload reads the workspace as it is on the disk, and a generation plan is
+# a generation that has not happened yet, so a plan of the two together would
+# describe a state that never exists
+STEP_GENERATE = 'generate'
+STEP_UPLOAD = 'upload'
+STEPS = (STEP_GENERATE, STEP_UPLOAD)
+
+
+class RunSteps:
+    """
+    What one run of a config does: which step runs, or which step only plans.
+
+    The two steps are independent on purpose: a workspace can be generated
+    without publishing it, and a generation can be published by a machine that
+    did not generate it (see publish.upload.GenerationRun). The plan of a step
+    reads its inputs and writes nothing, the run of one writes.
+
+    The two arguments are exclusive: `--action` runs a step for real, `--dry_run`
+    only plans it, and asking for both in the same run is a mistake of the
+    caller, refused here rather than interpreted. A plan names one step as well:
+    the upload reads the workspace the disk holds, so a plan of an upload over a
+    generation that is only planned would report a generation that does not
+    exist.
+
+    Attributes:
+        action (str): '' for both steps, or the one step that runs
+        dry_run (str): '' for no plan, or the one step that only plans
+    """
+
+    def __init__(self, action='', dry_run=''):
+        """
+        Args:
+            action (str): '' for both steps, or one of STEPS. Defaults to ''
+            dry_run (str): '' for no plan, or one of STEPS. Defaults to ''
+
+        Raises:
+            ValueError: If a value is unknown, or both are set
+        """
+        if action and action not in STEPS:
+            raise ValueError(f'Unknown action "{action}", expected one of {STEPS}')
+        if dry_run and dry_run not in STEPS:
+            raise ValueError(f'Unknown dry run "{dry_run}", expected one of {STEPS}')
+        if action and dry_run:
+            raise ValueError(
+                f'--action "{action}" runs a step and --dry-run "{dry_run}" plans one: '
+                f'one run does one of the two')
+        self.action = action
+        self.dry_run = dry_run
+
+    def __repr__(self):
+        return f'<RunSteps action={self.action!r} dry_run={self.dry_run!r}>'
+
+    def __eq__(self, other):
+        if not isinstance(other, RunSteps):
+            return NotImplemented
+        return (self.action, self.dry_run) == (other.action, other.dry_run)
+
+    def runs(self, step):
+        """
+        Whether a step does its work in this run.
+
+        Args:
+            step (str): STEP_GENERATE or STEP_UPLOAD
+
+        Returns:
+            bool: True when the step runs for real
+        """
+        if self.dry_run:
+            return False
+        return self.action in ('', step)
+
+    def plans(self, step):
+        """
+        Whether a step only reports what it would do.
+
+        Args:
+            step (str): STEP_GENERATE or STEP_UPLOAD
+
+        Returns:
+            bool: True when the step plans
+        """
+        return self.dry_run == step
+
+    def skips(self, step):
+        """
+        Whether a step is left out of this run entirely.
+
+        Args:
+            step (str): STEP_GENERATE or STEP_UPLOAD
+
+        Returns:
+            bool: True when the step neither runs nor plans
+        """
+        return not self.runs(step) and not self.plans(step)
+
+
+# the Type field of the two config models. The text is declared once, so the
+# help comments of the two templates say the same thing
+ConfigTypeField = Annotated[ConfigType, Meta(extra={"help": [
+    "Server that runs this repo: 'pack' or 'git'",
+    "[pack] packrepo / packdep / wheel / latest.pack, the pack server",
+    "[git] latest.json / manifest.json / {old}.zip, the git-over-cdn server",
+    "A file without this key is a pack config, the git server requires the key",
+]})]
 
 
 class ConfigError(Exception):
@@ -47,6 +173,109 @@ def require_valid(config):
     if errors:
         reasons = '; '.join(str(error) for error in errors)
         raise ConfigError(f'Cannot read "{config.file}": {reasons}')
+
+
+def read_config_type(file):
+    """
+    Read the Type of a config file, from the raw yaml and nothing else.
+
+    YamlConfig writes a file back with the defaults of its model when the file
+    is missing, unreadable, or holds a value the model refuses. The two config
+    models share Repo, Lookback and Publish, so a file read with the model of
+    the other server is rewritten with the values of that server. The Type is
+    therefore read here, before any model sees the file, and a file that cannot
+    be classified is reported instead of being repaired.
+
+    Args:
+        file (str): Absolute path of the yaml file
+
+    Returns:
+        str | None: 'pack' or 'git' for a file that declares one, '' for a file
+            that holds no Type key, e.g. a pack config written before the field
+            existed, and None for a file that does not exist yet: the reader
+            creates it from its own model, and the new file carries the Type of
+            that model
+
+    Raises:
+        ConfigError: If the file is not a readable yaml mapping, or declares a
+            Type that is not one of CONFIG_TYPES
+    """
+    try:
+        data = atomic_read_bytes(file)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise ConfigError(f'Cannot read the Type of "{file}": {e}') from None
+    try:
+        content = yaml_loads(data)
+    except yaml.YAMLError as e:
+        raise ConfigError(
+            f'Cannot read the Type of "{file}", the file is not readable yaml: {e}') from None
+    if content is None:
+        # an empty file, or one that holds comments only
+        return ''
+    if not isinstance(content, dict):
+        raise ConfigError(f'Cannot read the Type of "{file}", the file is not a yaml mapping')
+    value = content.get('Type')
+    if value is None or value == '':
+        return ''
+    if value not in CONFIG_TYPES:
+        raise ConfigError(
+            f'Unknown Type {value!r} in "{file}", '
+            f'expected one of {", ".join(CONFIG_TYPES)}')
+    return value
+
+
+def config_type_matches(type_value, expected):
+    """
+    Whether a config of this Type is read by the reader of the expected server.
+
+    A file without the key is a pack config: the pack configs written before
+    the field existed must keep running. The git server is new, its configs are
+    new files too, so it requires the key to be declared.
+
+    Args:
+        type_value (str | None): The Type of the file, see read_config_type
+        expected (str): 'pack' or 'git', the TYPE of the reader
+
+    Returns:
+        bool: True if the file belongs to the expected server
+    """
+    return (type_value or 'pack') == expected
+
+
+def check_config_type(file, expected):
+    """
+    Refuse a config file that belongs to the other server, before the model
+    reads it.
+
+    The check runs before the first read of YamlConfig.data: a file of the
+    other server that the wrong model reads would be written back with the
+    defaults of that model, losing the values of the file.
+
+    Args:
+        file (str): Absolute path of the yaml file
+        expected (str): 'pack' or 'git', the TYPE of the reader
+
+    Raises:
+        ConfigError: If the file declares the other Type; the file is not
+            written in that case
+    """
+    type_value = read_config_type(file)
+    if type_value is None:
+        # the file does not exist, the reader creates it from its own model and
+        # the created file carries the Type of that model
+        return
+    if config_type_matches(type_value, expected):
+        return
+    if not type_value:
+        # only the git reader gets here: a missing Type is a pack config
+        raise ConfigError(
+            f'The config holds no Type, a "{expected}" config declares it, '
+            f'add "Type: {expected}" to the file, file="{file}"')
+    raise ConfigError(
+        f'The config declares Type "{type_value}", this server reads '
+        f'"{expected}" configs only, file="{file}"')
 
 
 class RepoConfig(Struct):
@@ -235,6 +464,7 @@ class PackRepoModel(Struct):
     and egg problem. The machine of the server reaches the indexes itself, or
     through `Env.Proxy` when it cannot.
     """
+    Type: ConfigTypeField = 'pack'
     Repo: RepoConfig = field(default_factory=RepoConfig)
     Lookback: LookbackConfig = field(default_factory=LookbackConfig)
     Env: EnvConfig = field(default_factory=EnvConfig)
@@ -294,7 +524,8 @@ class PackRepoConfig(YamlConfig):
 
     config/template.yaml is the template of a config file, written on the
     start of the pack server, see write_template. It is not a config itself
-    and is not run by the server.
+    and is not run by the server. The reader reads one file: the entry of the
+    run directory lists the config folder and names the file to read.
 
     Author, Repo, Remote and Branch must not be empty: every user of the
     config needs them, so the check lives here and the users do not check
@@ -319,7 +550,11 @@ class PackRepoConfig(YamlConfig):
     """
 
     # folder of the config files, relative to the run directory
-    CONFIG_FOLDER = 'config'
+    CONFIG_FOLDER = CONFIG_FOLDER
+
+    # the Type the reader owns: a config file that declares the other one is
+    # refused before the model reads it, see check_config_type
+    TYPE = 'pack'
 
     # template of a config file, written on the start of the pack server
     TEMPLATE_FILE = 'template.yaml'
@@ -332,29 +567,12 @@ class PackRepoConfig(YamlConfig):
         except ValueError as e:
             raise ConfigError(f'Invalid config file name: {e}') from None
         super().__init__(file, model=PackRepoModel)
+        # before the first read of the data: the model would write the file
+        # back with its defaults, and this file may be the config of the other
+        # server, which shares Repo / Lookback / Publish with this one
+        check_config_type(self.file, self.TYPE)
         self._check_repo()
         self._check_env()
-
-    @classmethod
-    def iter_files(cls):
-        """
-        Iter the config files of the run directory
-
-        The config files are the *.yaml files of the config folder, sorted by
-        name so a run follows the same order every time. The template is
-        skipped, it is the file the operator copies and fills, and a file that
-        is not a *.yaml file is not a config either, e.g. the tmp file of an
-        interrupted write (file.yaml.xxxxxxxx.tmp). A folder that does not
-        exist has no config.
-
-        Yields:
-            str: File name of a config in the config folder, e.g.
-                'LmeSzinc_AzurLaneAutoScript_master.yaml'
-        """
-        folder = env.PROJECT_ROOT.joinpath(cls.CONFIG_FOLDER)
-        for name in sorted(folder.iter_filenames(ext='.yaml')):
-            if name != cls.TEMPLATE_FILE:
-                yield name
 
     @classmethod
     def write_template(cls):

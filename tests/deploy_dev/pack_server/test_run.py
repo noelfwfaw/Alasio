@@ -3,28 +3,46 @@ Tests for PackRun: one config is generated and then published, in that order.
 
 The generation (PackRepo / Repo) is faked on the run module, the config reader is
 real and the publication runs over the in-process COS service, so the tests check
-the chain itself: a config that fails to generate is not published, a config that
-fails to publish is reported, and the other configs still run.
+the chain itself: a config that fails to generate is not published, a failed
+publication is reported, and the two halves see the same config object.
+
+`run_config()` takes a config object that the caller read and runs under a lock
+the caller holds: the entry of the run directory lists the folder, reads each
+file and takes the lock, so the order of the configs, the per-config log files
+and the lock are tested there.
+
+The matrix of `--action` / `--dry-run` (TestTheFiveRuns) is the one place where a
+whole log is asserted: only the clone is replaced, so the generation is the flow
+of Repo over the mock repo, the publication is the real one over the fake COS
+service, and its transfers are one at a time. The other tests stub the steps,
+because what they decide is not what a step logs.
 """
 
+from types import SimpleNamespace
+
 import pytest
+import trio
 
 import alasio.deploy_dev.pack_server.run as run_module
-from alasio.deploy_dev.pack_server.model import ConfigError, PackRepoModel, RepoConfig
+from alasio.codegen.pypisite.flat.gen import STYLE_FILE
+from alasio.deploy_dev.pack_server.model import (
+    STEP_GENERATE, STEP_UPLOAD, ConfigError, PackRepoConfig, PackRepoModel, RepoConfig, RunSteps
+)
 from alasio.deploy_dev.pack_server.publish.channel import ChannelUpload
-from alasio.deploy_dev.pack_server.publish.lock import ChannelLock
-from alasio.deploy_dev.pack_server.run import PackRun, PackRunError
+from alasio.deploy_dev.pack_server.repo import Repo
+from alasio.deploy_dev.pack_server.repo_latest import LATEST_FILE, RepoLatest
+from alasio.deploy_dev.pack_server.run import PackRun
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import YamlConfig
 from alasio.ext.path import PathStr
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
-from tests.deploy_dev.pack_server.conftest import use_memory_lock
+from tests.deploy_dev.pack_server.conftest import BUILTIN_GITATTRIBUTES, PAGE_SHEET, use_memory_lock
 from tests.deploy_dev.pack_server.publish import conftest as publish_fixtures
 from tests.deploy_dev.pack_server.publish.conftest import (
     AUTHOR, BRANCH, BROKEN_VALUE_CONFIG, CHANNEL, REPO, Generation, make_model, make_remote, write_text_config
 )
-from tests.deploy_dev.pack_server.publish.test_lock import holder_thread
+from tests.deploy_dev.pack_server.test_repo import make_repo, register_wheels
 
 # the fixtures of the publication, reused here: the services of the mirror and the
 # credentials belong to that package, and the run drives the real publication
@@ -44,16 +62,25 @@ def run_dir(fs, monkeypatch):
     A run directory of the pack server, set as env.PROJECT_ROOT.
 
     The lock of a channel is swapped for the in-memory lock of the tests, see
-    the conftest of the pack server.
+    the conftest of the pack server. The builtin .gitattributes of the library
+    and the css sheet of the flat page are next to the run directory, the way
+    the conftest of the pack server provides them: the tests of the whole flow
+    run the pack encoders over the mock repo.
 
     Returns:
         PathStr: Absolute path of the run directory
     """
-    root = PathStr.new(fs.root_dir.path).joinpath('pack_server')
-    root.makedirs(exist_ok=True)
-    monkeypatch.setattr(env, 'PROJECT_ROOT', root)
+    root = PathStr.new(fs.root_dir.path)
+    library = root.joinpath('alasio')
+    run = root.joinpath('pack_server')
+    fs.create_dir(library)
+    run.makedirs(exist_ok=True)
+    fs.create_file(library.joinpath('.gitattributes'), contents=BUILTIN_GITATTRIBUTES)
+    fs.create_file(STYLE_FILE, contents=PAGE_SHEET)
+    monkeypatch.setattr(env, 'ALASIO_ROOT', library)
+    monkeypatch.setattr(env, 'PROJECT_ROOT', run)
     use_memory_lock(monkeypatch)
-    return root
+    return run
 
 
 def write_config(root, name=FILE, remotes=None, branch=BRANCH):
@@ -74,16 +101,34 @@ def write_config(root, name=FILE, remotes=None, branch=BRANCH):
     YamlConfig(folder.joinpath(name), model=PackRepoModel).write_data(model)
 
 
-def stub_generation(monkeypatch, generated=None, fail=()):
+def read_config(root, name=FILE):
     """
-    Replace the generation step with one that writes a generation on the disk.
+    Read the config file of the test the way the entry does.
+
+    Args:
+        root (PathStr): Run directory
+        name (str): File name in the config folder. Defaults to FILE
+
+    Returns:
+        PackRepoConfig: The reader of the file
+    """
+    return PackRepoConfig(name)
+
+
+def stub_generation(monkeypatch, calls=None, fail=()):
+    """
+    Replace the two steps of a generation with ones that record the call.
+
+    The generate step writes a generation on the disk, so the upload that
+    follows it finds a workspace; the plan step only records the call.
 
     Args:
         monkeypatch (pytest.MonkeyPatch): The fixture of the test
-        generated (list): Names of the configs that were generated, filled here
+        calls (list): ('generate' | 'plan', workspace name) of every call,
+            filled here
         fail (tuple): Config names whose generation fails
     """
-    generated = [] if generated is None else generated
+    calls = [] if calls is None else calls
 
     def generate(config):
         name = config.data.workspace_name
@@ -91,62 +136,60 @@ def stub_generation(monkeypatch, generated=None, fail=()):
             raise ValueError(f'cannot pack {name}')
         # the generator writes pack/{workspace}; the name of the fixture channel
         # is the one of make_model()
-        generation = Generation(env.PROJECT_ROOT.joinpath('pack').joinpath(name))
+        folder = env.PROJECT_ROOT.joinpath('pack').joinpath(name)
+        generation = Generation(folder)
         generation.write('aaaaaaaa', {
             'packrepo/aaaaaaaa/full.pack': b'full pack',
         })
-        generated.append(name)
+        calls.append(('generate', name))
+        # the record of the generation, read back from the barrier the stub just
+        # wrote: the flow answers the record of the file, not a summary of it
+        return SimpleNamespace(latest=RepoLatest(generation.path(f'packrepo/{LATEST_FILE}')))
+
+    def plan(config):
+        calls.append(('plan', config.data.workspace_name))
+        return {'latest': '', 'window': 0, 'present': 0, 'barrier': ''}
 
     monkeypatch.setattr(run_module, '_generate', generate)
-    return generated
+    monkeypatch.setattr(run_module, '_plan', plan)
+    return calls
 
 
 class TestPackRun:
-    """Generate then publish, one config at a time."""
+    """Generate then publish, for the one config the caller read."""
 
     @pytest.mark.trio
-    async def test_a_config_is_generated_then_published(self, run_dir, credentials_env,
-                                                        monkeypatch):
-        """The workspace of the config reaches the mirror of the config."""
-        write_config(run_dir)
-        generated = stub_generation(monkeypatch)
-        results = await PackRun(client=credentials_env.client()).run()
-        assert generated == [CHANNEL]
-        assert [result.status for result in results] == ['ok']
-        # the content file, the barrier and the manifest
-        assert results[0].uploaded == 3
-        assert f'pack/{CHANNEL}/manifest.json' in credentials_env.objects
-
-    @pytest.mark.trio
-    async def test_each_config_writes_its_own_log_file(self, run_dir, credentials_env,
+    async def test_the_two_halves_see_the_config_object(self, run_dir, credentials_env,
                                                        monkeypatch):
-        """Every config writes a log file of its own, named after the config.
+        """The generation and the publication read the object the caller read.
 
-        The run of a config is thousands of lines: a failure of one config is
-        read from its own file instead of from the log of the whole run, which
-        the biggest config dominates.
+        One file, one read: the caller's reader is what both halves use, so an
+        edit of the file between the read and the run does not reach the run.
         """
-        write_config(run_dir, FILE)
-        write_config(run_dir, 'other.yaml', remotes={'cos-2': make_remote()}, branch='dev')
+        write_config(run_dir)
         stub_generation(monkeypatch)
-        await PackRun(client=credentials_env.client()).run()
+        seen = []
+        generate = run_module._generate
 
-        folder = run_dir.joinpath('log')
-        names = sorted(folder.iter_filenames())
-        mine = [name for name in names if name.endswith('_LmeSzinc_Repo_master.txt')]
-        other = [name for name in names if name.endswith('_other.txt')]
-        assert len(mine) == 1, names
-        assert len(other) == 1, names
-        # the run itself has a log of its own, the two configs are apart from it
-        assert len(names) == 3, names
+        def checked_generate(config):
+            seen.append(config)
+            return generate(config)
 
-        mine_text = folder.joinpath(mine[0]).atomic_read_text()
-        other_text = folder.joinpath(other[0]).atomic_read_text()
-        # the header line of a section is uppercased
-        assert 'RUNNING CONFIG "LMESZINC_REPO_MASTER.YAML"' in mine_text
-        assert 'OTHER.YAML' not in mine_text
-        assert 'RUNNING CONFIG "OTHER.YAML"' in other_text
-        assert 'LMESZINC_REPO_MASTER.YAML' not in other_text
+        original = ChannelUpload.run
+
+        async def checked_upload(self, dry_run=False):
+            seen.append(self.local.workspace)
+            return await original(self, dry_run)
+
+        monkeypatch.setattr(run_module, '_generate', checked_generate)
+        monkeypatch.setattr(ChannelUpload, 'run', checked_upload)
+        config = read_config(run_dir)
+        await PackRun(client=credentials_env.client()).run_config(config)
+        # the generation gets the object, the publication the folder of the same
+        # workspace: one file, one read
+        assert seen[0] is config
+        assert seen[1] == env.PROJECT_ROOT.joinpath('pack').joinpath(
+            config.data.workspace_name)
 
     @pytest.mark.trio
     async def test_a_failed_generation_is_not_published(self, run_dir, credentials_env,
@@ -154,107 +197,13 @@ class TestPackRun:
         """A config whose generation failed is reported and its mirror untouched."""
         write_config(run_dir)
         stub_generation(monkeypatch, fail=(CHANNEL,))
-        with pytest.raises(PackRunError) as caught:
-            await PackRun(client=credentials_env.client()).run()
-        assert [name for name, _reason in caught.value.errors] == [FILE]
+        with pytest.raises(ValueError, match=f'cannot pack {CHANNEL}'):
+            await PackRun(client=credentials_env.client()).run_config(read_config(run_dir))
         assert credentials_env.objects == {}
-
-    @pytest.mark.trio
-    async def test_one_failed_config_does_not_stop_the_other(self, run_dir, credentials_env,
-                                                             monkeypatch):
-        """Every config is run: the failed one is reported, the other is published.
-
-        The second config is another branch of the repo, so it is another
-        workspace: a failure of the first one must neither stop its generation
-        nor keep it off the mirror.
-        """
-        write_config(run_dir, FILE)
-        write_config(run_dir, 'other.yaml', remotes={'cos-2': make_remote()}, branch='dev')
-        stub_generation(monkeypatch, fail=(CHANNEL,))
-        with pytest.raises(PackRunError) as caught:
-            await PackRun(client=credentials_env.client()).run()
-        assert [name for name, _reason in caught.value.errors] == [FILE]
-        assert f'pack/{AUTHOR}_{REPO}_dev/manifest.json' in credentials_env.objects
-        assert f'pack/{CHANNEL}/manifest.json' not in credentials_env.objects
-
-    @pytest.mark.trio
-    async def test_the_lock_covers_the_generation_and_the_publication(
-            self, run_dir, credentials_env, monkeypatch):
-        """Both halves of a config run under the lock of its channel.
-
-        The publication reads the tree the generation wrote: a second run of the
-        channel must not slip in between them, so the lock is taken before the
-        generation and released after the last upload.
-        """
-        write_config(run_dir)
-        held = []
-        generated = stub_generation(monkeypatch)
-        generate = run_module._generate
-
-        def checked_generate(config):
-            held.append(ChannelLock(CHANNEL).is_locked)
-            generate(config)
-
-        original = ChannelUpload.run
-
-        async def checked_upload(self, dry_run=False):
-            held.append(ChannelLock(CHANNEL).is_locked)
-            return await original(self, dry_run)
-
-        monkeypatch.setattr(run_module, '_generate', checked_generate)
-        monkeypatch.setattr(ChannelUpload, 'run', checked_upload)
-        results = await PackRun(client=credentials_env.client()).run()
-        assert held == [True, True]
-        assert generated == [CHANNEL]
-        assert [result.status for result in results] == ['ok']
-        assert not ChannelLock(CHANNEL).is_locked
-
-    @pytest.mark.trio
-    async def test_a_busy_channel_is_reported(self, run_dir, credentials_env, monkeypatch):
-        """A channel another run holds is reported, and it is not generated.
-
-        The holder is a generation or a publication of the same workspace; the
-        scheduler retries the channel on its next round, so this run leaves it
-        alone instead of waiting.
-        """
-        write_config(run_dir)
-        generated = stub_generation(monkeypatch)
-        thread, release = holder_thread(ChannelLock(CHANNEL))
-        try:
-            with pytest.raises(PackRunError) as caught:
-                await PackRun(client=credentials_env.client()).run()
-        finally:
-            release.set()
-            thread.join(30)
-        assert generated == []
-        assert credentials_env.objects == {}
-        assert 'is being generated or published by another run' in str(
-            caught.value.errors[0][1])
-
-    @pytest.mark.trio
-    async def test_a_dry_run_skips_the_generation(self, run_dir, credentials_env,
-                                                 monkeypatch):
-        """A dry run prints the plan of a workspace that is already there."""
-        write_config(run_dir)
-        Generation(run_dir.joinpath('pack').joinpath(CHANNEL)).write('aaaaaaaa', {
-            'packrepo/aaaaaaaa/full.pack': b'full pack',
-        })
-        stub_generation(monkeypatch, generated=[])
-        with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run(dry_run=True)
-        assert [result.status for result in results] == ['dry-run']
-        assert 'dry run, the generation is skipped' in capture.concat()
-        assert credentials_env.objects == {}
-
-    @pytest.mark.trio
-    async def test_no_config_is_not_a_failure(self, run_dir):
-        """An empty config folder is a run with nothing to do."""
-        results = await PackRun().run()
-        assert results == []
 
     @pytest.mark.trio
     async def test_a_value_that_fell_back_is_refused(self, run_dir, credentials_env):
-        """A value the reader replaced with its default stops the run.
+        """A value the reader replaced with its default stops the config.
 
         YamlConfig falls back to the default of a value that fails validation
         and records the failure; the run must not publish with a value nobody
@@ -262,22 +211,328 @@ class TestPackRun:
         """
         write_text_config(run_dir, BROKEN_VALUE_CONFIG, FILE)
         with pytest.raises(ConfigError, match='Concurrency'):
-            await PackRun(client=credentials_env.client()).run()
+            await PackRun(client=credentials_env.client()).run_config(read_config(run_dir))
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
-    async def test_a_broken_config_stops_the_run(self, run_dir, credentials_env, monkeypatch):
-        """A config that has to be edited stops the run before the next config.
+    async def test_a_broken_config_is_refused(self, run_dir, credentials_env, monkeypatch):
+        """A config that has to be edited fails before the generation.
 
         It is a ConfigError, not a failed config: another attempt cannot fix a
-        value the operator has to fill in, so the other configs are not run.
+        value the operator has to fill in.
         """
-        write_config(run_dir, FILE)
-        write_config(run_dir, 'other.yaml', remotes={'cos-2': make_remote()})
-        YamlConfig(run_dir.joinpath('config').joinpath(FILE), model=PackRepoModel).write_data(
+        folder = run_dir.joinpath('config')
+        folder.makedirs(exist_ok=True)
+        YamlConfig(folder.joinpath(FILE), model=PackRepoModel).write_data(
             PackRepoModel(Repo=RepoConfig(Remote='u', Author='', Repo=REPO, Branch=BRANCH)))
         generated = stub_generation(monkeypatch)
+        # the reader refuses the empty Author, before a run is built
         with pytest.raises(ConfigError, match='Empty Author'):
-            await PackRun(client=credentials_env.client()).run()
+            read_config(run_dir)
         assert generated == []
+        assert credentials_env.objects == {}
+
+    @pytest.mark.trio
+    async def test_the_config_of_another_server_is_refused(self, run_dir, credentials_env):
+        """A git config never reaches the pack reader, and its mirror is untouched."""
+        folder = run_dir.joinpath('config')
+        folder.makedirs(exist_ok=True)
+        with open(folder.joinpath(FILE), 'w', encoding='utf-8') as f:
+            f.write(f"""\
+Type: git
+Repo:
+  Remote: https://github.com/LmeSzinc/{REPO}
+  Author: {AUTHOR}
+  Repo: {REPO}
+  Branch: {BRANCH}
+""")
+        with pytest.raises(ConfigError, match='declares Type "git"'):
+            read_config(run_dir)
+        assert credentials_env.objects == {}
+
+
+# one transfer in flight, so the lines of a publication come in the order of the
+# manifest, which is what the log of a run is asserted against
+ONE_AT_A_TIME = {'cos-main': make_remote(Concurrency=1)}
+
+# the version the mock repo of the tests packs, the newest commit of make_repo()
+VERSION = 'c3'
+
+
+def workspace_of():
+    """
+    The workspace of the config of the tests: {run directory}/pack/{channel}
+
+    Returns:
+        PathStr: Absolute path of the folder
+    """
+    return env.PROJECT_ROOT.joinpath('pack').joinpath(CHANNEL)
+
+
+def real_generation(monkeypatch, mirror):
+    """
+    Replace the clone with the mock repo, and keep both steps of it real.
+
+    The clone is the one step a test cannot run, it reaches the network: the
+    generation of the config is then the flow of Repo, and its plan is the plan
+    of the same flow, so the log of a run is the log of the real thing.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): The fixture of the test
+        mirror (MockMirror): The mirror the wheels of the flow are fetched from
+    """
+
+    def generate(config):
+        gen = Repo(make_repo(), config.data, client=mirror.client)
+        gen.run()
+        gen.commit()
+        return gen
+
+    def plan(config):
+        return Repo(make_repo(), config.data, client=mirror.client).plan()
+
+    monkeypatch.setattr(run_module, '_generate', generate)
+    monkeypatch.setattr(run_module, '_plan', plan)
+
+
+def generate_workspace(config, mirror):
+    """
+    Write the generation of the config before the call under test.
+
+    Args:
+        config (PackRepoConfig): The config of the repo
+        mirror (MockMirror): The mirror the wheels are fetched from
+
+    Returns:
+        Repo: The flow that ran
+    """
+    gen = Repo(make_repo(), config.data, client=mirror.client)
+    gen.run()
+    gen.commit()
+    return gen
+
+
+def generation_log(config, workspace):
+    """
+    The log of one generation, the whole flow of Repo.
+
+    Args:
+        config (PackRepoConfig): The config the run read
+        workspace (PathStr): Folder of the workspace
+
+    Returns:
+        str: The log, one line per file the flow writes
+    """
+    return f"""\
+============================================= GENERATE =============================================
+INFO | GENERATE
+---------------------------------------------- WHEELS ----------------------------------------------
+INFO | WHEELS
+INFO | Using pack_deps of module/config/_index/mod_entry.yaml at c3: httpx, alasio
+----------------------------------------- DEPENDENCY PACKS -----------------------------------------
+INFO | DEPENDENCY PACKS
+INFO | [1/2] Fetching wheel of "httpx==0.28.1", index="http://mirror", role=target
+INFO | Download index page: "http://mirror/httpx/"
+INFO | Download wheel: "http://mirror/packages/httpx-0.28.1-py3-none-any.whl" -> "{workspace}/.wheel_cache/httpx/0.28.1/httpx-0.28.1-py3-none-any.whl"
+INFO | [2/2] Fetching wheel of "alasio==2.0.3", index="http://mirror", role=target
+INFO | Download index page: "http://mirror/alasio/"
+INFO | Download wheel: "http://mirror/packages/alasio-2.0.3-py3-none-any.whl" -> "{workspace}/.wheel_cache/alasio/2.0.3/alasio-2.0.3-py3-none-any.whl"
+INFO | Generating the dependency packs of "{CHANNEL}": 2 dependencies, 2 versions
+INFO | [1/2] Building dependency packs of "httpx": 1 versions, target=0.28.1
+INFO | Writing full pack: "{workspace}/packdep/httpx/0.28.1/full.pack"
+INFO | [2/2] Building dependency packs of "alasio": 1 versions, target=2.0.3
+INFO | Writing full pack: "{workspace}/packdep/alasio/2.0.3/full.pack"
+INFO | Dependency packs of "{CHANNEL}" generated
+---------------------------------------------- PACKS -----------------------------------------------
+INFO | PACKS
+INFO | Generating packs of "{CHANNEL}": 1 versions, latest={VERSION}
+INFO | Writing full pack: "{workspace}/packrepo/{VERSION}/full.pack"
+INFO | Packs of "{CHANNEL}" generated, latest={VERSION}
+------------------------------------------ RELEASE EXPORT ------------------------------------------
+INFO | RELEASE EXPORT
+INFO | Exporting the release trees of "{CHANNEL}": version={VERSION}
+INFO | Unpacking the tree of {VERSION} to "{workspace}/.repo"
+INFO | Unpacking data to "{workspace}/.repo"
+INFO | Replacing files to "{workspace}/.repo"
+INFO | Unpack done
+INFO | Touched 6 release files of "{workspace}/.repo"
+INFO | Unpacking 2 dependencies of "{CHANNEL}" to "{workspace}/.dep"
+INFO | [1/2] Unpacking "httpx==0.28.1" to "{workspace}/.dep"
+INFO | Unpacking data to "{workspace}/.dep", name="httpx"
+INFO | Replacing files to "{workspace}/.dep", name="httpx"
+INFO | Unpack done
+INFO | Touched 9 release files of "{workspace}/.dep"
+INFO | [2/2] Unpacking "alasio==2.0.3" to "{workspace}/.dep"
+INFO | Unpacking data to "{workspace}/.dep", name="alasio"
+INFO | Replacing files to "{workspace}/.dep", name="alasio"
+INFO | Unpack done
+INFO | Touched 8 release files of "{workspace}/.dep"
+INFO | Copy deploy config: "{workspace}/.repo/config/deploy.template.yaml" -> "{workspace}/.repo/config/deploy.yaml"
+INFO | Copy app asar: "{workspace}/.dep/alasio/deploy_data/webapp/app.asar" -> "{workspace}/.repo/resources/app.asar"
+-------------------------------------------- PIP INDEX ---------------------------------------------
+INFO | PIP INDEX
+INFO | No provided dependency of "{CHANNEL}", no pip index page is written
+------------------------------------------- LATEST PACK --------------------------------------------
+INFO | LATEST PACK
+INFO | Writing latest info: version={VERSION}, "{workspace}/packrepo/latest.pack"
+--------------------------------------------- MANIFEST ---------------------------------------------
+INFO | MANIFEST
+INFO | Manifest of "{CHANNEL}": version={VERSION}, 4 files, 29 private
+INFO | Write local manifest: "{workspace}/.manifest.json"
+INFO | Write manifest: "{workspace}/manifest.json"
+------------------------------------------- STALE FILES --------------------------------------------
+INFO | STALE FILES
+INFO | Cleaned up "{CHANNEL}": 35 files kept, 0 removed
+INFO | Repo "{CHANNEL}" committed
+INFO | Config "{config.file}": the generation is done, version={VERSION}
+"""
+
+
+def generation_plan_log(config, workspace):
+    """
+    The log of one plan of a generation, the whole plan of Repo.
+
+    Args:
+        config (PackRepoConfig): The config the run read
+        workspace (PathStr): Folder of the workspace
+
+    Returns:
+        str: The log, one line per pack the plan names
+    """
+    return f"""\
+============================================= GENERATE =============================================
+INFO | GENERATE
+INFO | Config "{config.file}": the generation is planned, nothing is written
+-------------------------------------------- WORKSPACE ---------------------------------------------
+INFO | WORKSPACE
+INFO | Barrier of the workspace: none, the run publishes the first version
+---------------------------------------------- WHEELS ----------------------------------------------
+INFO | WHEELS
+INFO | Wheels not planned: the pins are fetched while the run goes, and a plan that named them would download them or guess
+----------------------------------------- DEPENDENCY PACKS -----------------------------------------
+INFO | DEPENDENCY PACKS
+INFO | Using pack_deps of module/config/_index/mod_entry.yaml at c3: httpx, alasio
+INFO | Plan of the dependency packs of "{CHANNEL}": 2 dependencies, 2 versions
+INFO | [1/2] Dependency packs of "httpx": 1 versions, target=0.28.1
+INFO | Would write full pack: "{workspace}/packdep/httpx/0.28.1/full.pack"
+INFO | [2/2] Dependency packs of "alasio": 1 versions, target=2.0.3
+INFO | Would write full pack: "{workspace}/packdep/alasio/2.0.3/full.pack"
+INFO | Plan of the dependency packs of "{CHANNEL}": 0 kept, 2 to write
+---------------------------------------------- PACKS -----------------------------------------------
+INFO | PACKS
+INFO | Plan of the packs of "{CHANNEL}": 1 versions, latest={VERSION}
+INFO | The dependency snapshot is not final, the channels httpx, alasio have no target full pack on the disk: every pack of the version is planned as written
+INFO | Would write full pack: "{workspace}/packrepo/{VERSION}/full.pack"
+INFO | Plan of the packs of "{CHANNEL}": 0 kept, 1 to write
+------------------------------------------ RELEASE EXPORT ------------------------------------------
+INFO | RELEASE EXPORT
+INFO | Release trees not planned: they are unpacked from the wheels the run fetches, and a plan that named them would download them or guess
+"""
+
+
+def upload_log():
+    """
+    The log of one publication, the real flow over the fake COS service.
+
+    Returns:
+        str: The log, one line per key the mirror receives
+    """
+    return f"""\
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
+INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
+INFO |   PUT 1/5  892.00B packdep/alasio/2.0.3/full.pack
+INFO |   PUT 2/5   1.09KB packdep/httpx/0.28.1/full.pack
+INFO |   PUT 3/5  761.00B packrepo/{VERSION}/full.pack
+INFO | [cos-main] {CHANNEL}: version={VERSION} 5 to upload (3.03KB), 0 unchanged, 0 to retire (0.00B)
+INFO |   PUT 4/5   22.00B packrepo/latest.pack  barrier
+INFO |   PUT 5/5  311.00B manifest.json  manifest
+"""
+
+
+class TestTheFiveRuns:
+    """The five things one call can be, each with the whole log it writes.
+
+    The two steps are stubbed: their own reports are tested with the steps, and
+    the log here is the one the run adds around them.
+    """
+
+    @pytest.mark.trio
+    async def test_the_whole_flow(self, run_dir, credentials_env, mirror, monkeypatch):
+        """No argument: the generation, then its publication."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes=ONE_AT_A_TIME)
+        config = read_config(run_dir)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(client=credentials_env.client()).run_config(config)
+        assert capture.concat() == generation_log(config, workspace_of()) + upload_log()
+        assert [result.status for result in results] == ['ok']
+        assert results[0].uploaded == 5
+        assert f'pack/{CHANNEL}/manifest.json' in credentials_env.objects
+
+    @pytest.mark.trio
+    async def test_the_generation_alone(self, run_dir, credentials_env, mirror, monkeypatch):
+        """--action=generate writes the workspace, and publishes nothing."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes=ONE_AT_A_TIME)
+        config = read_config(run_dir)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(client=credentials_env.client()).run_config(
+                config, steps=RunSteps(action=STEP_GENERATE))
+        assert capture.concat() == (
+            generation_log(config, workspace_of())
+            + f'INFO | Config "{config.file}": the upload is skipped\n')
+        assert results is None
+        assert credentials_env.objects == {}
+
+    @pytest.mark.trio
+    async def test_the_upload_alone(self, run_dir, credentials_env, mirror, monkeypatch):
+        """--action=upload publishes the workspace on the disk, and generates nothing."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes=ONE_AT_A_TIME)
+        config = read_config(run_dir)
+        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(client=credentials_env.client()).run_config(
+                config, steps=RunSteps(action=STEP_UPLOAD))
+        assert capture.concat() == (
+            f'INFO | Config "{config.file}": the generation is skipped\n' + upload_log())
+        assert [result.status for result in results] == ['ok']
+
+    @pytest.mark.trio
+    async def test_the_plan_of_the_generation(self, run_dir, credentials_env, mirror, monkeypatch):
+        """--dry-run=generate reports the generation, and writes nothing."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes=ONE_AT_A_TIME)
+        config = read_config(run_dir)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(client=credentials_env.client()).run_config(
+                config, steps=RunSteps(dry_run=STEP_GENERATE))
+        assert capture.concat() == (
+            generation_plan_log(config, workspace_of())
+            + f'INFO | Config "{config.file}": the upload is skipped\n')
+        assert results is None
+        assert credentials_env.objects == {}
+
+    @pytest.mark.trio
+    async def test_the_plan_of_the_upload(self, run_dir, credentials_env, mirror, monkeypatch):
+        """--dry-run=upload reports the publication, and sends nothing."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes=ONE_AT_A_TIME)
+        config = read_config(run_dir)
+        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(client=credentials_env.client()).run_config(
+                config, steps=RunSteps(dry_run=STEP_UPLOAD))
+        assert capture.concat() == (
+            f'INFO | Config "{config.file}": the generation is skipped\n'
+            f'INFO | Config "{config.file}": the upload is planned, nothing is written\n'
+            + upload_log())
+        assert [result.status for result in results] == ['dry-run']
         assert credentials_env.objects == {}

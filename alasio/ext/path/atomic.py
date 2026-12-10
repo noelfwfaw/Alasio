@@ -1,3 +1,4 @@
+import errno
 import os
 import random
 import stat
@@ -11,6 +12,9 @@ WINDOWS_MAX_ATTEMPT = 8
 WINDOWS_RETRY_DELAY = 0.05
 # Default chunk size to 256KB
 CHUNK_SIZE = 262144
+# os.open() opens in text mode on Windows unless O_BINARY is set, which would
+# translate "\r\n" of the content into "\n"; POSIX has no O_BINARY
+O_BINARY = getattr(os, 'O_BINARY', 0)
 
 
 def random_id():
@@ -140,6 +144,28 @@ def is_folder(file):
     except OSError:
         # missing, a parent that is not a folder, a path that cannot be read
         return False
+
+
+def _raise_is_a_directory(file):
+    """
+    Raise IsADirectoryError when a refused open() was caused by a folder
+
+    Windows reports the open() of a folder with the same PermissionError as the
+    open() of a file another process holds, so neither a read nor a retry loop
+    can tell a permanent failure from a transient lock on that error alone.
+    POSIX names the folder in the failure itself. The readers of the whole
+    content call this on the refused open() of their own, the ones that return
+    a handle or a stream are called through by the Windows branch of their
+    retry.
+
+    Args:
+        file (str): Path the refused open() was made on
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+    """
+    if is_folder(file):
+        raise IsADirectoryError(errno.EISDIR, 'Is a directory', file) from None
 
 
 def file_replace(path_from, path_to):
@@ -489,43 +515,149 @@ def atomic_write_stream(file, data_generator, mode=None):
     atomic_replace_tmp(tmp, file)
 
 
-def file_read_text(file, encoding='utf-8', errors='strict'):
-    """
+def file_read_text(file, encoding='utf-8', errors='strict', newline=None):
+    r"""
     Read text file content
+
+    The bytes are read once by file_read_bytes() and decoded here: the io
+    layer of a text mode open() costs more than the read of a small file, and
+    the decode of the whole content answers the same text.
+
+    The newline argument is the one of open():
+
+    - None: universal newlines, every "\r\n" and every lone "\r" of the
+      file is translated to "\n", which is what a text mode open() answers;
+    - '', '\n', '\r' or '\r\n': universal newlines are recognized, but the
+      line endings are returned untranslated.
 
     Args:
         file (str): Source file path
         encoding (str): Text encoding. Defaults to 'utf-8'.
         errors (str): Error handling strategy. Defaults to 'strict'.
             'strict', 'ignore', 'replace' and any other errors mode in open()
+        newline (str): Newline translation. Defaults to None, translate every
+            line ending to '\n'. '' to return the line endings untranslated
 
     Returns:
         str: File content
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+        ValueError: If newline is not None, '', '\n', '\r' or '\r\n'
+        TypeError: If newline is neither str nor None
     """
-    with open(file, mode='r', encoding=encoding, errors=errors) as f:
-        return f.read()
+    content = file_read_bytes(file)
+    # the order of open(): the path is opened first, and the newline is
+    # checked before a byte is decoded
+    if newline is not None:
+        if not isinstance(newline, str):
+            raise TypeError(f"argument 'newline' must be str or None, not {type(newline).__name__}")
+        if newline not in ('', '\n', '\r', '\r\n'):
+            raise ValueError(f'illegal newline value: {newline}')
+    content = content.decode(encoding, errors)
+    # universal newlines of open(): None translates every line ending to "\n",
+    # "\r\n" first and the lone "\r" left, so "\r\r\n" becomes two line
+    # breaks; the other values return the endings untranslated
+    if newline is None and '\r' in content:
+        content = content.replace('\r\n', '\n').replace('\r', '\n')
+    return content
 
 
-def file_read_text_stream(file, encoding='utf-8', errors='strict', chunk_size=CHUNK_SIZE):
-    """
+def file_read_text_stream(file, encoding='utf-8', errors='strict', newline=None, chunk_size=CHUNK_SIZE):
+    r"""
     Read text file content as stream
+
+    The newline argument is the one of open(): None translates every line
+    ending to "\n" as the chunks are read, '' and the three explicit endings
+    return the line endings untranslated. A "\r\n" of the file is never split
+    across two chunks by the translation of None, and it may be split when the
+    endings are kept: a caller that keeps the endings joins the chunks before
+    it looks for a line break.
 
     Args:
         file (str): Source file path
         encoding (str): Text encoding. Defaults to 'utf-8'.
         errors (str): Error handling strategy. Defaults to 'strict'.
             'strict', 'ignore', 'replace' and any other errors mode in open()
+        newline (str): Newline translation. Defaults to None, translate every
+            line ending to '\n'. '' to return the line endings untranslated
         chunk_size (int): Size of chunks to read. Defaults to 256KB.
 
     Yields:
         str: Generator yielding file content chunks
+
+    Raises:
+        ValueError: If newline is not None, '', '\n', '\r' or '\r\n'
+        TypeError: If newline is neither str nor None
     """
-    with open(file, mode='r', encoding=encoding, errors=errors) as f:
+    with open(file, mode='r', encoding=encoding, errors=errors, newline=newline) as f:
         while 1:
             chunk = f.read(chunk_size)
             if not chunk:
                 return
             yield chunk
+
+
+def file_read_bytes_stat(file):
+    """
+    Read binary file content and the mode of the file, in one open
+
+    The file is opened with os.open() instead of open(): the io layer builds
+    an object per file, which costs more than the read of a small file. The
+    size comes from os.fstat() on the same descriptor, so one os.read() of the
+    exact size returns the whole content. The read is not split into chunks: a
+    chunked read costs one more copy per file plus a system call per chunk,
+    and it is slower in both small and large files. A short read is repeated,
+    POSIX allows read() to return less than requested; an empty file skips the
+    read altogether.
+
+    A path that holds a folder answers IsADirectoryError here, on every
+    platform: POSIX opens a folder for reading and refuses the read, Windows
+    refuses the open() with the PermissionError it also uses for a file
+    another process holds. Naming the folder in this primitive keeps the
+    knowledge in one place, and the retry of the atomic layer never sees a
+    folder at all.
+
+    Args:
+        file (str): Source file path
+
+    Returns:
+        tuple[bytes, int]: File content and st_mode of the file
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+    """
+    # O_BINARY is required on Windows: os.open() defaults to text mode there
+    try:
+        fd = os.open(file, os.O_RDONLY | O_BINARY)
+    except PermissionError:
+        # a folder never becomes openable, the attempts of the caller would
+        # only repeat the same lookup for the same answer
+        _raise_is_a_directory(file)
+        raise
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            # POSIX opens a folder for reading and fails on the read: name it
+            # before the read, the same answer Windows gives above
+            raise IsADirectoryError(errno.EISDIR, 'Is a directory', file)
+        size = st.st_size
+        if not size:
+            # an empty file has nothing to read
+            return b'', st.st_mode
+        chunks = []
+        while size:
+            chunk = os.read(fd, size)
+            if not chunk:
+                # the file shrank after fstat()
+                break
+            chunks.append(chunk)
+            size -= len(chunk)
+        if len(chunks) == 1:
+            return chunks[0], st.st_mode
+        return b''.join(chunks), st.st_mode
+    finally:
+        os.close(fd)
 
 
 def file_read_bytes(file):
@@ -537,11 +669,11 @@ def file_read_bytes(file):
 
     Returns:
         bytes: File content
+
+    Raises:
+        IsADirectoryError: If the path is a folder
     """
-    # No python-side buffering when reading the entire file to speedup reading
-    # https://github.com/python/cpython/pull/122111
-    with open(file, mode='rb', buffering=0) as f:
-        return f.read()
+    return file_read_bytes_stat(file)[0]
 
 
 def file_read_bytes_stream(file, chunk_size=CHUNK_SIZE):
@@ -582,26 +714,39 @@ def file_read_bytes_into(file, buffer):
             yield n
 
 
-def atomic_read_text(file, encoding='utf-8', errors='strict'):
-    """
+def atomic_read_text(file, encoding='utf-8', errors='strict', newline=None):
+    r"""
     Atomic file read with minimal IO operation
+
+    A path that holds a folder answers IsADirectoryError, named by the
+    primitive before the failure reaches this retry, so no attempt is spent on
+    it.
 
     Args:
         file (str): Source file path
         encoding (str): Text encoding. Defaults to 'utf-8'.
         errors (str): Error handling strategy. Defaults to 'strict'.
             'strict', 'ignore', 'replace' and any other errors mode in open()
+        newline (str): Newline translation. Defaults to None, translate every
+            line ending to '\n'. '' to return the line endings untranslated
 
     Returns:
         str: File content
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+        ValueError: If newline is not None, '', '\n', '\r' or '\r\n'
+        TypeError: If newline is neither str nor None
     """
     if IS_WINDOWS:
         # PermissionError on Windows if another process is replacing
         last_error = None
         for attempt in range(WINDOWS_MAX_ATTEMPT):
             try:
-                return file_read_text(file, encoding=encoding, errors=errors)
+                return file_read_text(file, encoding=encoding, errors=errors, newline=newline)
             except PermissionError as e:
+                # a folder never reaches this branch, file_read_text() names it
+                # before the retry sees the error
                 last_error = e
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
@@ -610,11 +755,11 @@ def atomic_read_text(file, encoding='utf-8', errors='strict'):
             raise last_error from None
     else:
         # Linux and Mac allow reading while replacing
-        return file_read_text(file, encoding=encoding, errors=errors)
+        return file_read_text(file, encoding=encoding, errors=errors, newline=newline)
 
 
-def atomic_read_text_stream(file, encoding='utf-8', errors='strict', chunk_size=CHUNK_SIZE):
-    """
+def atomic_read_text_stream(file, encoding='utf-8', errors='strict', newline=None, chunk_size=CHUNK_SIZE):
+    r"""
     Atomic file read with streaming support
 
     Args:
@@ -622,20 +767,32 @@ def atomic_read_text_stream(file, encoding='utf-8', errors='strict', chunk_size=
         encoding (str): Text encoding. Defaults to 'utf-8'.
         errors (str): Error handling strategy. Defaults to 'strict'.
             'strict', 'ignore', 'replace' and any other errors mode in open()
+        newline (str): Newline translation. Defaults to None, translate every
+            line ending to '\n'. '' to return the line endings untranslated
         chunk_size (int): Size of chunks to read. Defaults to 256KB.
 
     Yields:
         str: Generator yielding file content chunks
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+        ValueError: If newline is not None, '', '\n', '\r' or '\r\n'
+        TypeError: If newline is neither str nor None
     """
     if IS_WINDOWS:
         # PermissionError on Windows if another process is replacing
         last_error = None
         for attempt in range(WINDOWS_MAX_ATTEMPT):
             try:
-                yield from file_read_text_stream(file, encoding=encoding, errors=errors, chunk_size=chunk_size)
+                yield from file_read_text_stream(
+                    file, encoding=encoding, errors=errors, newline=newline, chunk_size=chunk_size)
                 return
             except PermissionError as e:
                 last_error = e
+                # a folder never becomes openable, the attempts after this one
+                # would only repeat the same lookup for the same answer
+                if attempt == 0:
+                    _raise_is_a_directory(file)
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
                 continue
@@ -643,7 +800,8 @@ def atomic_read_text_stream(file, encoding='utf-8', errors='strict', chunk_size=
             raise last_error from None
     else:
         # Linux and Mac allow reading while replacing
-        yield from file_read_text_stream(file, encoding=encoding, errors=errors, chunk_size=chunk_size)
+        yield from file_read_text_stream(
+            file, encoding=encoding, errors=errors, newline=newline, chunk_size=chunk_size)
         return
 
 
@@ -651,11 +809,18 @@ def atomic_read_bytes(file):
     """
     Atomic file read with minimal IO operation
 
+    A path that holds a folder answers IsADirectoryError, named by the
+    primitive before the failure reaches this retry, so no attempt is spent on
+    it.
+
     Args:
         file (str): Source file path
 
     Returns:
         bytes: File content
+
+    Raises:
+        IsADirectoryError: If the path is a folder
     """
     if IS_WINDOWS:
         # PermissionError on Windows if another process is replacing
@@ -664,6 +829,8 @@ def atomic_read_bytes(file):
             try:
                 return file_read_bytes(file)
             except PermissionError as e:
+                # a folder never reaches this branch, file_read_bytes() names
+                # it before the retry sees the error
                 last_error = e
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
@@ -673,6 +840,47 @@ def atomic_read_bytes(file):
     else:
         # Linux and Mac allow reading while replacing
         return file_read_bytes(file)
+
+
+def atomic_read_stat(file):
+    """
+    Atomic file read of the content and the mode, in one open
+
+    The content and st_mode come from the same descriptor, so a replace of the
+    file in between can not mix the content of one version with the mode of
+    another.
+
+    A path that holds a folder answers IsADirectoryError, named by the
+    primitive before the failure reaches this retry, so no attempt is spent on
+    it.
+
+    Args:
+        file (str): Source file path
+
+    Returns:
+        tuple[bytes, int]: File content and st_mode of the file
+
+    Raises:
+        IsADirectoryError: If the path is a folder
+    """
+    if IS_WINDOWS:
+        # PermissionError on Windows if another process is replacing
+        last_error = None
+        for attempt in range(WINDOWS_MAX_ATTEMPT):
+            try:
+                return file_read_bytes_stat(file)
+            except PermissionError as e:
+                # a folder never reaches this branch, file_read_bytes_stat()
+                # names it before the retry sees the error
+                last_error = e
+                delay = windows_attempt_delay(attempt)
+                time.sleep(delay)
+                continue
+        if last_error is not None:
+            raise last_error from None
+    else:
+        # Linux and Mac allow reading while replacing
+        return file_read_bytes_stat(file)
 
 
 def atomic_read_bytes_stream(file, chunk_size=CHUNK_SIZE):
@@ -685,6 +893,9 @@ def atomic_read_bytes_stream(file, chunk_size=CHUNK_SIZE):
 
     Yields:
         bytes: Generator yielding file content chunks
+
+    Raises:
+        IsADirectoryError: If the path is a folder
     """
     if IS_WINDOWS:
         # PermissionError on Windows if another process is replacing
@@ -695,6 +906,10 @@ def atomic_read_bytes_stream(file, chunk_size=CHUNK_SIZE):
                 return
             except PermissionError as e:
                 last_error = e
+                # a folder never becomes openable, the attempts after this one
+                # would only repeat the same lookup for the same answer
+                if attempt == 0:
+                    _raise_is_a_directory(file)
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
                 continue
@@ -716,6 +931,9 @@ def atomic_read_bytes_into(file, buffer):
 
     Yields:
         int: Length read
+
+    Raises:
+        IsADirectoryError: If the path is a folder
     """
     if IS_WINDOWS:
         # PermissionError on Windows if another process is replacing
@@ -726,6 +944,10 @@ def atomic_read_bytes_into(file, buffer):
                 return
             except PermissionError as e:
                 last_error = e
+                # a folder never becomes openable, the attempts after this one
+                # would only repeat the same lookup for the same answer
+                if attempt == 0:
+                    _raise_is_a_directory(file)
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
                 continue
@@ -757,6 +979,9 @@ def atomic_open(file, mode='r', encoding=None, makedir_on_write=True, **kwargs):
     Returns:
         file object: Opened file handle
 
+    Raises:
+        IsADirectoryError: If the path is a folder
+
     Examples:
         # Append-mode log file
         with atomic_open('log.txt', mode='a', encoding='utf-8') as f:
@@ -776,6 +1001,10 @@ def atomic_open(file, mode='r', encoding=None, makedir_on_write=True, **kwargs):
                 )
             except PermissionError as e:
                 last_error = e
+                # a folder never becomes openable, the attempts after this one
+                # would only repeat the same lookup for the same answer
+                if attempt == 0:
+                    _raise_is_a_directory(file)
                 delay = windows_attempt_delay(attempt)
                 time.sleep(delay)
                 continue

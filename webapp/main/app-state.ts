@@ -57,8 +57,18 @@ class AppState {
    */
   init(): void {
     nativeTheme.on("updated", () => {
-      if (this.configTheme === "system") {
-        this.deriveDisplay();
+      // The listener only follows the os while the config delegates to it.
+      if (this.configTheme !== "system") return;
+      // Re-derive on every event (the os value may have changed), but notify
+      // only when a display value actually moved: a redundant notification
+      // rebuilds the tray menu and pushes the shared state to the renderer
+      // for nothing. Every display value is compared, not just the theme, so
+      // the gate stays correct if the display language ever becomes
+      // runtime-mutable.
+      const prevTheme = this.displayTheme;
+      const prevLang = this.displayLang;
+      this.deriveDisplay();
+      if (this.displayTheme !== prevTheme || this.displayLang !== prevLang) {
         this.notify();
       }
     });
@@ -155,10 +165,12 @@ class AppState {
     //
     // Order matters when the config is 'system': themeSource must be settled
     // first, otherwise shouldUseDarkColors below would answer for the previous
-    // override. The 'updated' listener is filtered on configTheme, so this
-    // assignment cannot feed back into deriveDisplay while the override is a
-    // concrete value.
-    nativeTheme.themeSource = this.configTheme;
+    // override. Guard against redundant same-value assignments because on macOS
+    // (Electron 22) assigning themeSource = 'system' unconditionally calls
+    // AppKit setAppearance: and re-emits 'updated', which would loop forever.
+    if (nativeTheme.themeSource !== this.configTheme) {
+      nativeTheme.themeSource = this.configTheme;
+    }
     this.displayTheme =
       this.configTheme === "system" ? (nativeTheme.shouldUseDarkColors ? "dark" : "light") : this.configTheme;
   }

@@ -67,6 +67,33 @@ class ModelTaskRef(Struct):
 # key: {task_name}
 MODEL_TASK_INDEX = Dict[str, ModelTaskRef]
 
+
+class UpdateFuncRef(Struct):
+    """
+    {"name": "update_xxx", "args": {"emotion": ["Main", "Emotion"]}}
+
+    name: an update function of a version file, named with the "update_" prefix
+    args: key: argument name, free to choose
+        value: (task, group), the storage key of the row passed to that argument
+    """
+    name: str
+    args: Dict[str, Tuple[str, str]]
+
+
+class UpdateFileRef(Struct):
+    """
+    {"file": "_update/v1.py", "func": [UpdateFuncRef]}
+
+    file: path of the version file, relative to the config folder of the mod
+    """
+    file: str
+    func: List[UpdateFuncRef]
+
+
+# update.index.json
+# key: {version} as a decimal string, the keys of a json object are strings
+MODEL_UPDATE_INDEX = Dict[str, UpdateFileRef]
+
 # {nav}_config.json:
 #   {card_name}.{arg_name}.{attr}
 # {nav}_i18n.json:
@@ -96,6 +123,10 @@ class DecoderCache(metaclass=Singleton):
     @cached_property
     def MODEL_TASK_INDEX(self):
         return MsgpackDecoder(MODEL_TASK_INDEX)
+
+    @cached_property
+    def MODEL_UPDATE_INDEX(self):
+        return MsgpackDecoder(MODEL_UPDATE_INDEX)
 
     @cached_property
     def MODEL_DICT_DEPTH2_ANY(self):
@@ -143,14 +174,38 @@ class JsonPackCache(ResourceCache):
 
 
 class ModJsonCacheTTL(JsonCacheTTL):
-    def load_resource(self, file: str, decoder: MsgpackDecoder = None, default_factory=dict):
+    def load_resource(self, file: str, decoder: MsgpackDecoder = None, default_factory=dict, log_missing=True):
+        """
+        Read a json of the mod as the value of its decoder.
+
+        A file that is missing answers the default of the caller, and so does a
+        file that cannot be decoded. The caller that reads a file whose absence
+        is a normal state turns `log_missing` off, so a release without the file
+        writes no error; a file that is there but broken is always reported.
+
+        Args:
+            file (str): Path of the json
+            decoder (MsgpackDecoder): Decoder of the value. Defaults to None,
+                the value is decoded as plain msgpack
+            default_factory (callable): Called for the value of a file that is
+                missing or broken. Defaults to dict
+            log_missing (bool): Report a file that is not there. Defaults to
+                True
+
+        Returns:
+            T: The value, or the default of the caller
+        """
         try:
             pack = JSON_PACK_CACHE.get(file)
             if decoder is None:
                 return msgpack_decode(pack)
             else:
                 return decoder.decode(pack)
-        except (FileNotFoundError, DecodeError) as e:
+        except FileNotFoundError as e:
+            if log_missing:
+                logger.error(f'Failed to read model json: "{file}": {e}')
+            return default_factory()
+        except DecodeError as e:
             logger.error(f'Failed to read model json: "{file}": {e}')
             return default_factory()
         except Exception as e:

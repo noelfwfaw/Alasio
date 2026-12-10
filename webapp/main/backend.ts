@@ -1,10 +1,11 @@
 import { ChildProcess, spawn } from "child_process";
-import { BrowserWindow, app, session } from "electron";
+import { app, session } from "electron";
 import kill from "tree-kill";
 import { IPC_BACKEND_LOG, IPC_BACKEND_READY } from "../shared/ipc";
 import { acceptAnnouncement, parseAnnouncement } from "./announcement";
 import { appState } from "./app-state";
 import { LineSplitter } from "./line-splitter";
+import { sendToRenderer } from "./main-window";
 import { parseRelaunch } from "./relaunch";
 import { StartupLogBuffer } from "./startup-log";
 
@@ -48,7 +49,6 @@ const BACKEND_START_TIMEOUT = 30_000;
 const RELAUNCH_EXIT_TIMEOUT = 10_000;
 
 let backendProcess: ChildProcess | null = null;
-let mainWindow: BrowserWindow | null = null;
 
 // Electron-layer token state:
 // - authToken: the currently accepted token from the supervisor's stdout
@@ -140,10 +140,6 @@ function installContextEnv(): Record<string, string> {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export function setMainWindow(window: BrowserWindow) {
-  mainWindow = window;
-}
-
 /**
  * Record one startup stdout/stderr line. Before the backend is ready the
  * line is buffered (bounded, chronological) and additionally pushed to
@@ -158,7 +154,7 @@ function recordStartupLog(line: string) {
   if (backendReady) return;
   startupLog.record(line);
   if (startupLog.isSubscribed) {
-    mainWindow?.webContents.send(IPC_BACKEND_LOG, line);
+    sendToRenderer(IPC_BACKEND_LOG, line);
   }
 }
 
@@ -376,7 +372,7 @@ export function startBackend(
       if (settled) return;
       if (authToken && backendReady) {
         settle();
-        mainWindow?.webContents.send(IPC_BACKEND_READY);
+        sendToRenderer(IPC_BACKEND_READY);
         // The credential served its spawn: drop the copy this process holds,
         // so a later respawn of the backend cannot inject a consumed one.
         delete process.env.ALASIO_RESUME_TOKEN;

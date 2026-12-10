@@ -43,9 +43,23 @@ export type ArgData = {
    */
   fold_help?: boolean;
   /**
-   * Advanced settings are hide by default, user need to toggle to show advanced settings
+   * Level of the advanced settings the row belongs to, 0 when it is a plain row.
+   *
+   * - 0: a plain setting, always shown
+   * - 1: an advanced setting, also shown while its value differs from the default
+   * - 2: an advanced setting, shown only after the advanced settings are opened
+   *
+   * A config generated before the levels existed marks an advanced row with
+   * `true`, which then meant level 1, see getAdvancedLevel().
    */
-  advanced?: boolean;
+  advanced?: 0 | 1 | 2 | boolean;
+  /**
+   * Default value the generated config declares, sent for a level 1 advanced arg
+   * only. A row whose value differs from it stays visible while the advanced
+   * settings of the card are closed, so a change the user made never hides in
+   * the toggle.
+   */
+  default?: any;
   /**
    * Layout style, layout is determined according to `dt` by frontend (see $lib/component/arg/Arg.svelte)
    * Most `dt` are show as horizontal, some are special e.g. dt=textarea is vertical
@@ -88,6 +102,13 @@ export type ArgData = {
    * `shortest` of a commission filter
    */
   option_command?: any[];
+  /**
+   * Candidate tables of a `dt=filter-regex`, one entry per level: `pattern`
+   * decodes a stored item into one value per level, and each level offers the
+   * candidates of the table entry that matches the selection. The keys are
+   * already decoded by the backend, the frontend never parses a prefix.
+   */
+  levels?: { name: string; option: { key: Record<string, string>; option: string[] }[] }[];
   option_i18n?: Record<any, string>;
   // Msgspec constraints
   // https://jcristharif.com/msgspec/constraints.html
@@ -103,6 +124,8 @@ export type ArgData = {
   // The annotated value must be a multiple of multiple_of.
   multiple_of?: number;
   // A regex pattern that the annotated value must match against.
+  // On a dt="filter-regex" it is the decoder of every stored item instead (one
+  // named group per level), it is not a constraint there
   pattern?: string;
   // The annotated value must have a length greater than or equal to min_length.
   min_length?: number;
@@ -135,6 +158,13 @@ export type InputProps = {
   handleEdit?: (data: ArgData) => void;
   handleReset?: (data: ArgData) => void;
   isDesc?: boolean;
+  /**
+   * Called with the validity of the field: true while the text it shows is not
+   * accepted. Such a text is kept inside the input and never committed to
+   * `data.value`, so this is the only way for a form around the input to know
+   * that a field is refusing what was typed.
+   */
+  onInvalidChange?: (invalid: boolean) => void;
 };
 
 export type LayoutProps = InputProps & {
@@ -160,6 +190,60 @@ export function getArgName(arg: ArgData | InfoData): I18nTextData {
   }
   // Othersize show as {group_name}.{arg_name}
   return `${arg.group || "<UnknownGroup>"}.${arg.arg || "<UnknownArg>"}`;
+}
+
+/**
+ * Compare two values of an arg, nested arrays and objects included.
+ *
+ * The backend sends a value and its default in the same JSON form, so a
+ * structural comparison is enough: a tuple default arrives as an array.
+ *
+ * @param a First value
+ * @param b Second value
+ * @returns True when both values are structurally equal
+ */
+function isDeepEqual(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => isDeepEqual(item, b[index]));
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((key) => Object.prototype.hasOwnProperty.call(b, key) && isDeepEqual(a[key], b[key]));
+}
+
+/**
+ * The visibility level of a row behind the advanced settings of its card.
+ *
+ * The backend sends the level as is (see ArgData.advanced), except for a config
+ * generated before the levels existed: it marks an advanced row with `true`,
+ * which then meant the row waited for the toggle, i.e. level 1.
+ *
+ * @param arg Arg data of the row
+ * @returns 0 for a plain row, 1 for an advanced row that also shows a changed
+ *     value, 2 for an advanced row shown only after the toggle is opened
+ */
+export function getAdvancedLevel(arg: ArgData): 0 | 1 | 2 {
+  if (arg.advanced === 2) return 2;
+  if (arg.advanced === 1 || arg.advanced === true) return 1;
+  return 0;
+}
+
+/**
+ * Whether a row holds a value the user changed away from its default.
+ *
+ * Only a level 1 advanced arg carries a default; a row without one has nothing
+ * to compare against and is never treated as changed.
+ *
+ * @param arg Arg data of the row
+ * @returns True when the row carries a default and its value differs from it
+ */
+export function isArgModified(arg: ArgData): boolean {
+  if (!("default" in arg)) return false;
+  return !isDeepEqual(arg.value, arg.default);
 }
 
 /**
@@ -198,47 +282,14 @@ export function i18nTextToOneLine(text: I18nTextData | undefined | null): string
 }
 
 /**
- * Args of a dashboard group that are managed by the framework and must not be
- * rendered as editable rows in the config card.
- *
- * @param argKey Arg name
- * @param dashboardType Dashboard type from `_info.dashboard`, e.g. "Planner"
- * @returns True if the arg is internal to the dashboard type
- */
-export function isDashboardInternalArg(argKey: string, dashboardType: string): boolean {
-  if (argKey === "_info") return true;
-  if (argKey === "Time" || argKey === "ServerUpdate") return true;
-  // Value is the built-in dashboard value of every type except Planner, where
-  // it is a regular arg and may be used as a Value/Total pair.
-  if (argKey === "Value" && dashboardType !== "Planner") return true;
-  if ((dashboardType === "DynamicTotal" || dashboardType === "SoftTotal") && argKey === "Total") return true;
-  if (dashboardType === "Planner" && (argKey === "Progress" || argKey === "Eta")) return true;
-  return false;
-}
-
-/**
- * True when arg is one side of a complete Value/Total pair.
- *
- * @param argKey Arg name
- * @param groupData Dashboard group args
- * @returns True for both the Value and the Total of a complete pair
- */
-export function isDashboardPairArg(argKey: string, groupData: Record<string, ArgData>): boolean {
-  if (argKey.endsWith("Value")) {
-    return `${argKey.slice(0, -"Value".length)}Total` in groupData;
-  }
-  if (argKey.endsWith("Total")) {
-    return `${argKey.slice(0, -"Total".length)}Value` in groupData;
-  }
-  return false;
-}
-
-/**
  * Format the Value/Total pairs of a dashboard group for display.
  *
  * A pair is an arg ending with "Value" and its matching "Total" arg. Unpaired
  * args are ignored. One pair renders as "8 / 10"; multiple pairs render as
  * "(8, 33) / (10, 44)" in the order of the Value args.
+ *
+ * The editable args of a dashboard group (its Value/Total pairs included) are
+ * listed by dashboardFields() in $lib/components/dashboard/dashboardEdit.
  *
  * @param groupData Dashboard group args
  * @returns Pair text, empty when no complete pair exists
@@ -331,6 +382,53 @@ export function useArgValue<T>(data: ArgData) {
     submit,
     reset,
     getLabel,
+  };
+}
+
+/**
+ * Visibility of a text that folds behind a toggle of its own row, and that also
+ * opens while the setting around it is expanded (a card's advanced settings).
+ *
+ * The two inputs are getters rather than values, so this composable is created
+ * once during component init and still follows its inputs: a plain value would
+ * freeze at what it had on the first render. Call it at the top level of the
+ * component and do NOT wrap it in `$derived` the way `useArgValue` is wrapped:
+ * rebuilding the object would drop a fold the user made by hand.
+ *
+ * The toggle of the row keeps its own say. Flipping `visible` by hand is not
+ * undone by the next run of the expand sync, because that effect reads only its
+ * two inputs.
+ *
+ * example:
+ *   const help = useVisible(() => !!data.fold_help, () => isAdvanced);
+ *   <ToggleHelp bind:helpVisible={help.visible} />
+ *   {#if data.help && help.shown}...{/if}
+ *
+ * @param foldHelp A function returning true when the row has a folded text
+ * @param expanded A function returning true while the setting around it is open
+ * @returns An object with the expanded state of the text (`visible`, usable as
+ *     the bind target of the toggle) and whether to render the text (`shown`)
+ */
+export function useVisible(foldHelp: () => boolean, expanded: () => boolean) {
+  // Seed with the state the row mounts in: a row that the expand just revealed
+  // lands on screen already expanded, and must not flash folded for one frame.
+  let visible = $state(foldHelp() && expanded());
+  $effect(() => {
+    // A row without a folded text has nothing to sync, and a row that appears
+    // behind the expand is already seeded above
+    if (foldHelp()) visible = expanded();
+  });
+
+  return {
+    get visible() {
+      return visible;
+    },
+    set visible(newVisible: boolean) {
+      visible = newVisible;
+    },
+    get shown() {
+      return !foldHelp() || visible;
+    },
   };
 }
 

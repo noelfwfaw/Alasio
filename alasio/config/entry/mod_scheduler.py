@@ -4,12 +4,33 @@ from msgspec import NODEFAULT, Struct
 from msgspecerror import load_msgpack_with_default
 
 from alasio.base.filter import parse_filter
+from alasio.config.const import DataInconsistent
 from alasio.config.entry.mod_base import ModBase
 from alasio.config.entry.model import TaskItem
 from alasio.config.entry.utils import validate_task_name
 from alasio.config.table.config import AlasioConfigTable, ConfigRow
 from alasio.ext.cache import cached_property
 from alasio.logger import logger
+
+
+def _conflict_message(key, refs):
+    """
+    The line that names every model one row is declared with.
+
+    Args:
+        key (tuple[str, str]): (task, group) of the row.
+        refs (list[ModelGroupRef]): The distinct declarations of that row.
+
+    Returns:
+        str: e.g. ``"Shared" of task "Main" is declared with different models
+            "a.py:One" and "b.py:Two"``
+    """
+    models = [f'"{ref.file}:{ref.cls}"' for ref in refs]
+    if len(models) == 2:
+        listed = ' and '.join(models)
+    else:
+        listed = ', '.join(models[:-1]) + ' and ' + models[-1]
+    return f'"{key[1]}" of task "{key[0]}" is declared with different models {listed}'
 
 
 class ModScheduler(ModBase):
@@ -65,6 +86,76 @@ class ModScheduler(ModBase):
                 raise KeyError(f'No such task "{task}"')
             for group, group_ref in task_ref.group.items():
                 yield group, group_ref
+
+    def get_repair_refs(self, raise_on_conflict=False):
+        """
+        The group references a config row is read with, keyed by storage key.
+
+        Every task of the mod is covered: a config database belongs to one mod,
+        and whether a row is broken does not depend on which task asks.
+
+        A row is stored as (ref.task, group): the task that owns it, not the task
+        that declares it. Two tasks pointing at the same row therefore name the
+        same key, and the ref of its first declaration is the one kept, which is
+        also the model the row is bound with. A key declared with two models maps
+        to the list of those declarations: neither one is the model to write the
+        row with.
+
+        Args:
+            raise_on_conflict (bool): True to raise when one row is declared with
+                two models, instead of reporting it and answering the list.
+
+        Returns:
+            dict[tuple[str, str], ModelGroupRef | list[ModelGroupRef]]:
+                key: (ref.task, group), _global_bind first and then the order of
+                the index. The value is the ref of the row, or the list of the
+                distinct refs when the row is declared with different models.
+
+        Raises:
+            DataInconsistent: A row is declared with two models and
+                raise_on_conflict is set.
+        """
+        index = self.task_index_data()
+
+        def iter():
+            # _global_bind first, then the order of the index, so the first
+            # declaration of a row wins exactly like the binding of init_task()
+            global_bind = index.get('_global_bind', None)
+            if global_bind is not None:
+                yield from global_bind.group.items()
+            for task, task_ref in index.items():
+                if task == '_global_bind':
+                    continue
+                yield from task_ref.group.items()
+
+        refs = {}
+        for group, ref in iter():
+            key = (ref.task, group)
+            entry = refs.get(key)
+            if entry is None:
+                refs[key] = ref
+                continue
+            if isinstance(entry, list):
+                if any((prev.file, prev.cls) == (ref.file, ref.cls) for prev in entry):
+                    continue
+                entry.append(ref)
+                continue
+            if (entry.file, entry.cls) == (ref.file, ref.cls):
+                # Declared again with the same model, see _global_bind and cross
+                # task references: the same row, reached from two tasks
+                continue
+            refs[key] = [entry, ref]
+
+        for key, entry in refs.items():
+            if not isinstance(entry, list):
+                continue
+            message = _conflict_message(key, entry)
+            if raise_on_conflict:
+                raise DataInconsistent(message)
+            # The row is still declared, it just is not repaired: neither model
+            # is the right one to write it with
+            logger.warning(f'DataInconsistent: {message}')
+        return refs
 
     def iter_task_scheduler_group(self, dict_task_priority=None):
         """

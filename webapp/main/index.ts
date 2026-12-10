@@ -2,25 +2,14 @@ import * as path from "path";
 import { app, ipcMain } from "electron";
 import { IPC_BACKEND_LOG_SUBSCRIBE, IPC_BACKEND_START } from "../shared/ipc";
 import { appState } from "./app-state";
-import {
-  registerTokenInjection,
-  setBackendStatusCallback,
-  setMainWindow as setBackendWindow,
-  startBackend,
-  subscribeBackendLogs,
-} from "./backend";
+import { registerTokenInjection, setBackendStatusCallback, startBackend, subscribeBackendLogs } from "./backend";
 import { loadConfig } from "./config";
 import { setupEmbeddedRouteIPC } from "./embedded-route";
+import { getMainWindow } from "./main-window";
 import { registerAppProtocol } from "./protocol";
-import {
-  initSharedState,
-  setBackendStatus,
-  setRoute,
-  setMainWindow as setSharedStateWindow,
-  setupSharedStateIPC,
-} from "./shared-state";
-import { createTray, setMainWindow as setTrayWindow } from "./tray";
-import { createWindow, getMainWindow, setupWindowIPC } from "./window";
+import { initSharedState, setBackendStatus, setRoute, setupSharedStateIPC } from "./shared-state";
+import { createTray } from "./tray";
+import { createWindow, ensureWindow, setupWindowIPC } from "./window";
 
 // Disable GPU and configure Electron
 app.disableHardwareAcceleration();
@@ -102,10 +91,7 @@ if (!gotTheLock) {
       setupSharedStateIPC();
       setupWindowIPC();
 
-      const window = createWindow();
-      setSharedStateWindow(window);
-      setTrayWindow(window);
-      setBackendWindow(window);
+      createWindow();
 
       setRoute("error", appState.configError.type, appState.configError.currentPath);
 
@@ -130,10 +116,7 @@ if (!gotTheLock) {
     setupWindowIPC();
 
     // Create window
-    const window = createWindow();
-    setSharedStateWindow(window);
-    setTrayWindow(window);
-    setBackendWindow(window);
+    createWindow();
 
     // Startup log subscription: the invoke reply replays the buffered
     // startup log (chronological snapshot); lines recorded after the
@@ -174,9 +157,16 @@ if (!gotTheLock) {
     }
   });
 
+  // No window left means the process is on its way out: both quit paths (the
+  // title bar X through the confirmation, the tray Exit) end in quitApp(),
+  // and the app has no windowless mode to fall back to. Quitting here instead
+  // of keeping a dock or taskbar entry alive keeps the rule "a window exists
+  // or the app does not".
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
-      app.quit();
-    }
+    app.quit();
   });
+
+  // macOS activation (dock icon, re-launch): reveal the window, rebuilding it
+  // when it is gone. Never emitted on windows and linux.
+  app.on("activate", ensureWindow);
 }

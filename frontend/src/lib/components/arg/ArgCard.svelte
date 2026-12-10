@@ -1,6 +1,8 @@
 <script lang="ts">
   import StaticDatetime from "../arginput/StaticDatetime.svelte";
+  import DashboardEdit from "../dashboard/DashboardEdit.svelte";
   import PrettyValue from "../dashboard/PrettyValue.svelte";
+  import type { DashboardEditEvent } from "../dashboard/dashboardEdit";
   import Arg from "./Arg.svelte";
   import ArgGroupCard from "./ArgGroupCard.svelte";
   import CardEnable from "./CardEnable.svelte";
@@ -10,9 +12,9 @@
     type CardData,
     type InfoData,
     type InputProps,
+    getAdvancedLevel,
     getDashboardPairText,
-    isDashboardInternalArg,
-    isDashboardPairArg,
+    isArgModified,
   } from "./utils.svelte";
 
   type Props = {
@@ -20,6 +22,7 @@
     parentWidth: number;
     handleEdit: InputProps["handleEdit"];
     handleReset: InputProps["handleReset"];
+    handleMultiEdit?: (events: DashboardEditEvent[]) => void;
     handleCardReset?: (data: InfoData) => void;
     flashing?: boolean;
     class?: string;
@@ -29,6 +32,7 @@
     parentWidth,
     handleEdit,
     handleReset,
+    handleMultiEdit,
     handleCardReset,
     flashing = false,
     class: className,
@@ -46,45 +50,74 @@
 
   let isAdvanced = $state(false);
 
-  // Get extra args from a dashboard group
-  function getDashboardArgs(groupData: Record<string, ArgData>, dashboardType: string): string[] {
-    return Object.entries(groupData)
-      .filter(([argKey, _]) => {
-        if (isDashboardInternalArg(argKey, dashboardType)) return false;
-        // A Planner only displays its complete Value/Total pairs; custom
-        // settings such as "Custom" stay in the model but out of the card.
-        if (dashboardType === "Planner" && !isDashboardPairArg(argKey, groupData)) return false;
-        return true;
-      })
-      .map(([argKey]) => argKey);
+  /**
+   * True when the card holds an arg behind the advanced toggle: the scheduler
+   * args and the rows of the normal groups. A dashboard group shows one
+   * summary row and edits its args in a dialog, so it counts for nothing.
+   */
+  const hasAdvanced = $derived.by(() => {
+    for (const groupData of Object.values(Groups)) {
+      if ((groupData._info as ArgData | undefined)?.dashboard) continue;
+      if (Object.values(groupData).some((arg) => getAdvancedLevel(arg) > 0)) return true;
+    }
+    return Object.values(SchedulerRest).some((arg) => getAdvancedLevel(arg) > 0);
+  });
+
+  /**
+   * Entries of a group as displayed.
+   *
+   * A level 2 row waits for the toggle. A level 1 row is on screen as well while
+   * its value differs from the default: a change the user made must not hide
+   * behind the toggle.
+   */
+  function visibleEntries(groupData: Record<string, ArgData>) {
+    return Object.entries(groupData).filter(([, arg]) => {
+      const level = getAdvancedLevel(arg);
+      if (level === 0 || isAdvanced) return true;
+      return level === 1 && isArgModified(arg);
+    });
   }
+
+  const SchedulerRows = $derived(visibleEntries(SchedulerRest));
 </script>
 
 <ArgGroupCard title={Info?.name || "UnknownGroupName"} help={Info?.help} {flashing} class={className}>
   {#snippet headerExtra()}
     <!-- Other scheduler args -->
-    {#if Object.keys(SchedulerRest).length > 0}
+    {#if SchedulerRows.length > 0}
       <div class="flex w-full flex-col gap-y-1">
-        {#each Object.entries(SchedulerRest) as [argKey]}
+        {#each SchedulerRows as [argKey]}
           <Arg bind:data={cardData.Scheduler[argKey]} {parentWidth} {handleEdit} {handleReset} {isAdvanced} />
         {/each}
       </div>
     {/if}
-    <CardEnable bind:cardData {handleEdit} {handleReset} {handleCardReset} />
+  {/snippet}
+  {#snippet cardOverlay()}
+    <!-- The enable badge and the scheduled run float over the card corner: a
+         card-level layer, kept out of the header so it anchors on the card
+         instead of the header box on browsers that make a size container the
+         containing block of absolutely positioned descendants. -->
+    <CardEnable bind:cardData {handleEdit} {handleReset} {handleCardReset} bind:isAdvanced {hasAdvanced} />
   {/snippet}
   <!-- Group args -->
   {#each Object.entries(Groups) as [groupKey, groupData]}
-    <hr />
     {@const dashboardType = (groupData._info as ArgData | undefined)?.dashboard ?? ""}
-    {@const dashboardArgs = getDashboardArgs(groupData, dashboardType)}
     {@const pairText = dashboardType === "Planner" ? getDashboardPairText(groupData) : ""}
-    {#if dashboardType}
-      <!-- Dashboard -->
-      <div class="flex flex-col gap-y-1.5">
-        <!-- Display dashboard value and time as a compact arg -->
+    <!-- A group whose rows are all behind the advanced toggle keeps no
+         separator of its own while the toggle is closed -->
+    {@const rows = dashboardType ? [] : visibleEntries(groupData)}
+    {#if dashboardType || rows.length > 0}
+      <hr />
+      {#if dashboardType}
+        <!-- Dashboard: one summary row, every editable arg lives in the dialog -->
         <LayoutHorizontalLike data={groupData._info as ArgData}>
           {#snippet InputSnippet()}
-            <PrettyValue data={groupData} variant="primary" class="w-full text-left" />
+            <!-- The record editor sits right of the value: its dialog edits every
+                 editable arg of the group (see dashboardFields) as one batch -->
+            <div class="flex w-full min-w-0 items-center gap-x-1">
+              <PrettyValue data={groupData} variant="primary" class="min-w-0 flex-1 text-left" />
+              <DashboardEdit data={groupData} {handleEdit} {handleMultiEdit} />
+            </div>
           {/snippet}
           {#snippet PlaceholderSnippet()}
             <div class="flex flex-col gap-y-0.5">
@@ -97,18 +130,14 @@
             </div>
           {/snippet}
         </LayoutHorizontalLike>
-        <!-- Display extra dashboard args -->
-        {#each dashboardArgs as argKey}
-          <Arg bind:data={cardData[groupKey][argKey]} {parentWidth} {handleEdit} {handleReset} {isAdvanced} />
-        {/each}
-      </div>
-    {:else}
-      <!-- Normal group -->
-      <div class="flex flex-col gap-y-1.5">
-        {#each Object.entries(groupData) as [argKey]}
-          <Arg bind:data={cardData[groupKey][argKey]} {parentWidth} {handleEdit} {handleReset} {isAdvanced} />
-        {/each}
-      </div>
+      {:else}
+        <!-- Normal group -->
+        <div class="flex flex-col gap-y-1.5">
+          {#each rows as [argKey]}
+            <Arg bind:data={cardData[groupKey][argKey]} {parentWidth} {handleEdit} {handleReset} {isAdvanced} />
+          {/each}
+        </div>
+      {/if}
     {/if}
   {/each}
 </ArgGroupCard>

@@ -12,6 +12,7 @@ import {
 } from "../shared/ipc";
 import { appState } from "./app-state";
 import { ShutdownStage, setQuittingProbe, shutdownBackend } from "./backend";
+import { getMainWindow, sendToRenderer, setMainWindow } from "./main-window";
 import { type StartupWindowMode, getStartupWindowMode } from "./startup-args";
 
 // Minimum size of the main window, in DIP -- the same unit as `width` and
@@ -34,8 +35,11 @@ import { type StartupWindowMode, getStartupWindowMode } from "./startup-args";
 const MIN_WINDOW_WIDTH = 480;
 const MIN_WINDOW_HEIGHT = 480;
 
-let mainWindow: BrowserWindow | null = null;
 let isQuitting = false;
+// Whether a window was ever created. The startup path owns the first one:
+// macOS emits 'activate' while the app is still starting, and a window built
+// there would sit next to the startup one without ever being managed by it.
+let hasCreatedWindow = false;
 // In-flight graceful shutdown, shared by every entry point that quits the
 // app so a second request (clicking tray Exit twice, or confirming the
 // close dialog while the tray is already quitting) joins the first one
@@ -46,7 +50,20 @@ let quitPromise: Promise<void> | null = null;
 // the app before it takes the exit over (see backend.ts:requestRelaunch)
 setQuittingProbe(() => isQuitting);
 
-export function createWindow(): BrowserWindow {
+/**
+ * Create the main window.
+ *
+ * Args:
+ *     reveal (str): How the window is revealed once its first frame is
+ *         painted. "startup" applies the --window mode of this launch
+ *         (default/minimize/maximize/tray); "show" reveals it normally and
+ *         ignores that mode, which describes the launch and no longer
+ *         applies to a window rebuilt later. Defaults to "startup"
+ *
+ * Returns:
+ *     BrowserWindow: The new window, already registered with main-window
+ */
+export function createWindow(reveal: "startup" | "show" = "startup"): BrowserWindow {
   // The window is created hidden in production and revealed once the
   // renderer painted its first frame (ready-to-show): the window never
   // appears with an empty/loading frame — whatever route (loading/setup/
@@ -59,7 +76,7 @@ export function createWindow(): BrowserWindow {
   const isDev = !!process.env.VITE_DEV_SERVER_URL;
   const windowMode = getStartupWindowMode();
   const showImmediately = isDev && windowMode === "default";
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 960,
     height: 660,
     minWidth: MIN_WINDOW_WIDTH,
@@ -79,6 +96,10 @@ export function createWindow(): BrowserWindow {
       nodeIntegration: false,
     },
   });
+
+  // Publish the window before anything can reach the renderer: the shared
+  // state and the backend log push through this registry.
+  setMainWindow(win);
 
   // Reveal the window once the renderer painted its first frame (see the
   // comment above). Route switches themselves are emitted by the main
@@ -108,7 +129,12 @@ export function createWindow(): BrowserWindow {
   // on is already complete, and showing any earlier would re-open the
   // desktop-through race above.
   if (!showImmediately) {
-    mainWindow.once("ready-to-show", () => {
+    win.once("ready-to-show", () => {
+      if (reveal === "show") {
+        win.show();
+        win.focus();
+        return;
+      }
       showWindow(windowMode);
     });
   }
@@ -119,25 +145,25 @@ export function createWindow(): BrowserWindow {
   // region, window shortcuts, `--window=maximize` at startup. Keeping the
   // renderer in the loop instead of toggling a local flag there means the
   // button always matches the real window.
-  mainWindow.on("maximize", notifyMaximizedState);
-  mainWindow.on("unmaximize", notifyMaximizedState);
+  win.on("maximize", notifyMaximizedState);
+  win.on("unmaximize", notifyMaximizedState);
 
   // Load renderer
   if (process.env.VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
-    mainWindow.webContents.openDevTools();
+    win.loadURL(process.env.VITE_DEV_SERVER_URL);
+    win.webContents.openDevTools();
   } else {
     // app:// is registered by main/index.ts; the custom scheme is required
     // because SvelteKit's client-side router uses history.pushState, which
     // fails on the file:// protocol. The root path maps to index.html.
-    mainWindow.loadURL("app://bundle/");
+    win.loadURL("app://bundle/");
   }
 
   // Prevent default close behavior
-  mainWindow.on("close", (e) => {
+  win.on("close", (e) => {
     if (!isQuitting) {
       e.preventDefault();
-      mainWindow?.webContents.send(IPC_CONFIRM_CLOSE);
+      sendToRenderer(IPC_CONFIRM_CLOSE);
     }
   });
 
@@ -146,8 +172,8 @@ export function createWindow(): BrowserWindow {
   // navigation — a compromised renderer steering the window to an
   // external page — is blocked. In-app navigation happens inside the
   // iframe (client-side routing), so the top frame never needs to move.
-  mainWindow.webContents.on("will-navigate", (event, url) => {
-    const current = mainWindow?.webContents.getURL() ?? "";
+  win.webContents.on("will-navigate", (event, url) => {
+    const current = win.webContents.getURL();
     if (url !== current) {
       event.preventDefault();
     }
@@ -156,9 +182,60 @@ export function createWindow(): BrowserWindow {
   // window.open / target=_blank from the renderer: deny everything. The
   // embedded app never needs popups; external links are handled by the
   // frontend itself (if any) or simply do not work.
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
-  return mainWindow;
+  hasCreatedWindow = true;
+  return win;
+}
+
+/**
+ * Make sure the window exists and is visible.
+ *
+ * The tray outlives the window, and macOS treats a click on the dock icon as
+ * "show me this app": both need a way back to the UI, so a hidden window is
+ * revealed and a window that no longer exists is rebuilt. Without this the
+ * process could keep a tray icon, a dock icon and a running backend with no
+ * window to reach any of it.
+ *
+ * The two outcomes are not equivalent: revealing a hidden window keeps every
+ * bit of renderer state, while a rebuild reloads the whole shell and the
+ * embedded frontend (see createWindow).
+ *
+ * While the app is quitting the window is deliberately left alone: the
+ * shutdown owns it and must not be raced by a rebuild.
+ */
+export function ensureWindow(): void {
+  if (isQuitting) {
+    return;
+  }
+
+  // "Show" means show: a minimized window is restored rather than left in the
+  // taskbar/dock, and getMainWindow() already answers null for a destroyed
+  // one.
+  const win = getMainWindow();
+  if (win) {
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    win.show();
+    win.focus();
+    return;
+  }
+
+  // The startup path owns the first window; 'activate' can arrive while the
+  // app is still starting, and a window built here would sit next to the
+  // startup one without ever being managed by it.
+  if (!hasCreatedWindow) {
+    return;
+  }
+
+  // A rebuilt window is a reload, not a resume: the renderer boots from
+  // scratch and the iframe remounts at the last route the embedded frontend
+  // reported (embeddedRouteStore in the main process, the same mechanism a
+  // window reload uses). The route comes back, the page state inside the
+  // iframe does not -- that is the price of the window being gone, and the
+  // reason to prefer hiding a window over destroying it.
+  createWindow("show");
 }
 
 /**
@@ -184,7 +261,7 @@ export function createWindow(): BrowserWindow {
  * @param mode Startup mode requested through the command line
  */
 function showWindow(mode: StartupWindowMode) {
-  const target = mainWindow;
+  const target = getMainWindow();
   if (!target || mode === "tray") {
     return;
   }
@@ -198,33 +275,11 @@ function showWindow(mode: StartupWindowMode) {
   target.show();
 }
 
-export function getMainWindow(): BrowserWindow | null {
-  return mainWindow;
-}
-
 /**
  * Push the current maximize state of the main window to the renderer.
  */
 function notifyMaximizedState() {
-  sendToRenderer(IPC_WINDOW_MAXIMIZED_CHANGE, mainWindow?.isMaximized() ?? false);
-}
-
-/**
- * Send a message to the renderer, ignoring windows that are already gone.
- *
- * The shutdown flow keeps talking to the renderer (progress stages) while
- * the window may have been destroyed by another path.
- *
- * Args:
- *     channel (str): IPC channel name
- *     args (list[any]): Payload of the message
- */
-function sendToRenderer(channel: string, ...args: unknown[]) {
-  const target = mainWindow;
-  if (!target || target.isDestroyed()) {
-    return;
-  }
-  target.webContents.send(channel, ...args);
+  sendToRenderer(IPC_WINDOW_MAXIMIZED_CHANGE, getMainWindow()?.isMaximized() ?? false);
 }
 
 /**
@@ -255,9 +310,7 @@ export function quitApp(): Promise<void> {
       // window is destroyed (otherwise "reply was never sent" error)
       resolve();
       setImmediate(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.destroy();
-        }
+        getMainWindow()?.destroy();
         app.quit();
       });
     };
@@ -280,23 +333,25 @@ export function quitApp(): Promise<void> {
 
 export function setupWindowIPC() {
   ipcMain.on(IPC_WINDOW_MINIMIZE, () => {
-    mainWindow?.minimize();
+    getMainWindow()?.minimize();
   });
 
   ipcMain.on(IPC_WINDOW_MAXIMIZE, () => {
-    if (mainWindow?.isMaximized()) {
-      mainWindow.unmaximize();
+    const win = getMainWindow();
+    if (!win) return;
+    if (win.isMaximized()) {
+      win.unmaximize();
     } else {
-      mainWindow?.maximize();
+      win.maximize();
     }
   });
 
   // The renderer reads the state on mount: the window may already be
   // maximized before the title bar subscribes to the push channel.
-  ipcMain.handle(IPC_WINDOW_IS_MAXIMIZED, () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle(IPC_WINDOW_IS_MAXIMIZED, () => getMainWindow()?.isMaximized() ?? false);
 
   ipcMain.on(IPC_WINDOW_HIDE, () => {
-    mainWindow?.hide();
+    getMainWindow()?.hide();
   });
 
   ipcMain.handle(IPC_WINDOW_CONFIRM_CLOSE, () => quitApp());

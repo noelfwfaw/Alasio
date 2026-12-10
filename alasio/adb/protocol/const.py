@@ -11,8 +11,61 @@ CLSE = b'CLSE'
 WRTE = b'WRTE'
 
 ADB_COMMANDS = {SYNC, CNXN, AUTH, OPEN, OKAY, CLSE, WRTE}
-ADB_VERSION = 0x01000000
+# First argument of AUTH. A secure adbd sends a token, the host answers with the
+# signature of that token and, when the device does not know the key yet, with
+# the public key itself
+ADB_AUTH_TOKEN = 1
+ADB_AUTH_SIGNATURE = 2
+ADB_AUTH_RSAPUBLICKEY = 3
+# A device sends 20 random bytes to sign
+AUTH_TOKEN_SIZE = 20
+# Seconds to wait for the user to allow the key on the device. A first contact
+# shows a dialog, and the timeout of a request would close the connection before
+# the user can read it
+ADB_AUTH_CONFIRM_TIMEOUT = 60
+# From this version on the checksum of a message is optional: a peer of that
+# version may send 0 instead of the sum of the payload, and a connection of that
+# version verifies nothing
+ADB_VERSION_SKIP_CHECKSUM = 0x01000001
+# Version this client advertises in CNXN, the protocol version of a connection
+# is the lower of the two sides. An old adbd answers with its own version, the
+# connection then uses 0x01000000 and every message is checksummed
+ADB_VERSION = ADB_VERSION_SKIP_CHECKSUM
+# Payload of one message of the first version of the transport. An adbd that
+# predates the field leaves it empty and reads 4096 bytes per message
+ADB_MAX_PAYLOAD_V1 = 4096
+# Payload this client accepts and advertises in CNXN, the default since Android 5
 ADB_MAX_PAYLOAD = 256 * 1024
+# Bytes of output a stream buffers before it holds back the acknowledgement of
+# the device. A device sends the next write of a stream only after the previous
+# one was acknowledged, so holding one back is what slows a device down.
+# Without it a writer that is not read grows the buffer without a bound. The
+# value is the payload of one message of adbd, so a reader that keeps up takes
+# the output in pieces of a message and a device is only held back by a reader
+# that fell a whole message behind
+ADB_STREAM_RECV_BUFFER_SIZE = 1024 * 1024
+# A device may split its output into many small writes, and every write is a
+# separate object in the buffer of a stream. A write smaller than this is held
+# back and combined with the small writes that follow it, so a reader that fell
+# far behind holds a few objects per kilobyte instead of one object per write.
+# A write this large is worth an object of its own and is kept as it is: drawing
+# the line by the number of writes instead would combine the writes of a large
+# transfer, which copies the whole of it a second time. 4096 is the payload of
+# an old adbd, so the writes of a device that old already stand on their own
+ADB_STREAM_CHUNK_SIZE = 4096
+# Small writes are also combined once there are this many of them, whatever
+# their size. A device that writes a byte at a time would otherwise hold a
+# thousand objects for one kilobyte of output, and the wait for a chunk size is
+# paid back in object headers. Only writes below the chunk size are counted
+# here, so this never combines a write that was worth an object already
+ADB_STREAM_CHUNK_LIMIT = 32
+# Consecutive OPENs a device may leave unanswered before its connection is
+# dropped. Opening a service is a local operation of the device and adbd
+# answers it in milliseconds, so a peer that misses the whole timeout of one
+# request is not a device that is slow, and one that misses this many in a row
+# is not an adbd. Dropping the connection is what lets the next connect()
+# rebuild it, instead of every command paying the timeout forever
+ADB_OPEN_TIMEOUT_LIMIT = 3
 
 
 class AdbConnectionClosed(Exception):
@@ -20,6 +73,14 @@ class AdbConnectionClosed(Exception):
 
 
 class AdbConnectionTimeout(Exception):
+    pass
+
+
+class AdbAddressInvalid(Exception):
+    pass
+
+
+class AdbConnectionFailed(Exception):
     pass
 
 
@@ -32,6 +93,18 @@ class AdbStreamTimeout(Exception):
 
 
 class AdbMessageInvalid(Exception):
+    pass
+
+
+class AdbAuthKeyMissing(Exception):
+    pass
+
+
+class AdbAuthKeyInvalid(Exception):
+    pass
+
+
+class AdbAuthRejected(Exception):
     pass
 
 

@@ -2,6 +2,7 @@ from collections import defaultdict
 
 from msgspec import ValidationError
 
+from alasio.config.const import ADVANCED_MODIFIED
 from alasio.config.entry.mod import Mod
 from alasio.config.entry.mod_entry import MOD_FOLDERS, ModEntry
 from alasio.config.entry.model import ConfigSetEvent
@@ -248,6 +249,12 @@ class ModLoader:
                     logger.warning(f'DataInconsistent: Missing config of "{task_name}.{group_name}.{arg_name}" '
                                    f'when getting mod="{mod_name}", nav="{nav_name}"')
                     continue
+                # An advanced row that shows a changed value keeps the default the
+                # generated config declares, so the frontend can tell a change from
+                # the default while the advanced settings are closed. Level 2 rows
+                # never show a change early, so they need no default.
+                if arg_data.get('advanced') == ADVANCED_MODIFIED:
+                    arg_data['default'] = arg_data.get('value')
                 arg_data['value'] = value
 
         return out
@@ -275,6 +282,26 @@ class ModLoader:
         event = ConfigSetEvent(task=task_name, group=group_name, arg=arg_name, value=value)
         success, responses = mod.config_set(config_name, event, post_edit=True)
         return success, responses
+
+    def gui_config_batch_set(self, mod_name, config_name, events):
+        """
+        Set multiple config values in one atomic batch.
+        See ModConfig.config_batch_set()
+
+        Args:
+            mod_name (str):
+            config_name (str):
+            events (list[ConfigSetEvent]):
+
+        Returns:
+            tuple[bool, list[ConfigSetEvent]]:
+        """
+        try:
+            mod = self.dict_mod[mod_name]
+        except KeyError:
+            raise ValidationError(f'No such mod: "{mod_name}"') from None
+
+        return mod.config_batch_set(config_name, events, post_edit=True)
 
     def gui_config_reset(self, mod_name, config_name, task_name, group_name, arg_name):
         """
