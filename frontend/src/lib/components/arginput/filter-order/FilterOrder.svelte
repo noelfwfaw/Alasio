@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
   import Copy from "@lucide/svelte/icons/copy";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import { type InputProps, useArgValue } from "$lib/components/arg/utils.svelte";
@@ -6,6 +7,7 @@
   import { t } from "$lib/i18n";
   import { elementSize } from "$lib/use/size.svelte";
   import { cn } from "$lib/utils";
+  import { MARK_TONE, markTone } from "./FilterItemMarks.svelte";
   import {
     type PillBox,
     SECONDARY_SEPARATOR,
@@ -14,6 +16,7 @@
     duplicateIndexes,
     isRegex,
     isTwoLevel,
+    regexOutOfTable,
     splitOption,
     validItems,
   } from "./filterOrder";
@@ -89,6 +92,32 @@
     if (regex) return !isCommand(item) && regexValues(item) === null;
     if (twoLevel) return !valid.has(String(item));
     return options.length > 0 && !options.includes(item);
+  }
+
+  /**
+   * The items that decode but name a level value outside their candidate table
+   *
+   * Computed once per change like `decoded`: the pill line and its hidden probe
+   * both render every item, and each lookup walks the tables of every level.
+   */
+  const misfits = $derived.by(() => {
+    const out = new Set<string>();
+    if (!regex) return out;
+    for (const item of items) {
+      if (isCommand(item)) continue;
+      const values = decoded.get(String(item));
+      if (values && regexOutOfTable(levels, values)) out.add(String(item));
+    }
+    return out;
+  });
+
+  /**
+   * True for a decoded item that names a level value outside its candidate
+   * table. Such an item is legal and never matches, so it is not an error: the
+   * pill only carries a question mark, the tooltip lives in the editor.
+   */
+  function isMisfit(item: any): boolean {
+    return misfits.has(String(item));
   }
 
   /**
@@ -180,23 +209,44 @@
       <span class="text-xs text-muted-foreground">&gt;</span>
     {/if}
     <Badge variant="secondary" class="max-w-full rounded-full">
+      <!-- The settings page only marks the item, the tooltip lives in the
+           editor (see FilterRegexRow.svelte), so no mark here is a target -->
       {#if isInvalid(item)}
-        <!-- The settings page only marks the item, the tooltip of the invalid
-             item lives in the editor (see FilterOrderItem.svelte) -->
-        <span role="img" class="inline-flex shrink-0" aria-label={t.Input.FilterOrderInvalid()}>
-          <TriangleAlert class="size-3 shrink-0 text-destructive" />
+        <span
+          role="img"
+          class="inline-flex shrink-0"
+          aria-label={regex ? t.Input.FilterRegexUndecodable() : t.Input.FilterOrderInvalid()}
+        >
+          <TriangleAlert class="size-3 shrink-0 {MARK_TONE.invalid}" />
+        </span>
+      {/if}
+      {#if isMisfit(item)}
+        <!-- A value outside the candidate tables never matches, it is not an
+             error: the question mark carries the reason in the editor -->
+        <span role="img" class="inline-flex shrink-0" aria-label={t.Input.FilterRegexOutOfTable()}>
+          <CircleQuestionMark class="size-3 shrink-0 {MARK_TONE.misfit}" />
         </span>
       {/if}
       {#if duplicated.has(index)}
         <!-- A different shape from the invalid mark: the item itself is legal,
              it is its position that can not be read -->
         <span role="img" class="inline-flex shrink-0" aria-label={t.Input.FilterOrderDuplicate()}>
-          <Copy class="size-3 shrink-0 text-amber-600 dark:text-amber-400" />
+          <Copy class="size-3 shrink-0 {MARK_TONE.duplicate}" />
         </span>
       {/if}
       <!-- A long item truncates inside the pill instead of widening it past
-           the card, the pill itself is capped to the line width -->
-      <span class="min-w-0 truncate">{labelOf(item)}</span>
+           the card, the pill itself is capped to the line width. The text is
+           written in the tone of the mark of the pill, so the reason reads from
+           the item itself and not only from the icon in front of it -->
+      <span
+        data-slot="filter-order-pill-label"
+        class={cn(
+          "min-w-0 truncate",
+          markTone({ invalid: isInvalid(item), duplicate: duplicated.has(index), misfit: isMisfit(item) }),
+        )}
+      >
+        {labelOf(item)}
+      </span>
     </Badge>
   </span>
 {/snippet}

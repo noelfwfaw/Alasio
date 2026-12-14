@@ -2,8 +2,9 @@
   import { type DropIndicatorState } from "$lib/components/dnd";
   import * as Select from "$lib/components/ui/select";
   import { t } from "$lib/i18n";
+  import { cn } from "$lib/utils";
   import FilterItem from "./FilterItem.svelte";
-  import FilterItemMarks from "./FilterItemMarks.svelte";
+  import FilterItemMarks, { markTone } from "./FilterItemMarks.svelte";
 
   /**
    * One row of the filter-order editor
@@ -36,6 +37,11 @@
     secondaries?: string[];
     /** True when the secondary option of the row is not declared anymore */
     secondaryInvalid?: boolean;
+    /**
+     * True when the datatype declares secondary options, so a row without one
+     * still keeps the column: the marks of the rows then line up
+     */
+    reserveSecondary?: boolean;
     /** Label of a secondary option, translated through option_i18n by the caller */
     secondaryLabel?: (value: string) => string;
     /** Called with the new secondary option of the row */
@@ -58,6 +64,7 @@
     secondary = null,
     secondaries = [],
     secondaryInvalid = false,
+    reserveSecondary = false,
     secondaryLabel = (value: string) => value,
     onSecondaryChange,
     dropIndicator = null,
@@ -69,6 +76,10 @@
 
   // Only a row of the order carries a position, the unused column adds rows
   const ordered = $derived(column === "selected");
+
+  // The label of a marked row is written in the tone of its mark, so the why is
+  // read from the item itself and not only from the icon next to it
+  const tone = $derived(markTone({ invalid, duplicate }));
 </script>
 
 <FilterItem
@@ -87,8 +98,14 @@
 >
   <!-- The name and its secondary option share one box, the selector takes 2/5 of
        that box: the order buttons and the grip are not part of it, so the columns
-       line up row by row -->
-  <span data-slot="filter-order-label" class="min-w-0 flex-1 truncate">{label}</span>
+       line up row by row. The marks of the row pin to the right edge of the name
+       column, so a row reads "item [?]" and the option keeps its own column -->
+  <div class="flex min-w-0 flex-1 items-center gap-1">
+    <span data-slot="filter-order-label" class={cn("min-w-0 flex-1 truncate", tone)}>{label}</span>
+    {#if duplicate || invalid}
+      <FilterItemMarks {duplicate} {invalid} />
+    {/if}
+  </div>
   {#if ordered && secondaries.length > 0}
     <!-- The secondary option of the row, edited in place: the item of the value
          is "item-option" and the position never moves -->
@@ -107,7 +124,7 @@
           class="h-6! w-2/5 shrink-0 gap-1 border-0 bg-accent px-1.5 py-0 text-xs shadow-none"
           aria-label={`${t.Input.FilterOrderSecondary()} ${label}`}
         >
-          <span class="min-w-0 flex-1 truncate text-left" class:text-destructive={secondaryInvalid}>
+          <span class={cn("min-w-0 flex-1 truncate text-left", secondaryInvalid && "text-red")}>
             {secondary === null ? "" : secondaryLabel(secondary)}
           </span>
         </Select.Trigger>
@@ -115,7 +132,7 @@
           <Select.Group>
             {#if secondaryInvalid && secondary !== null}
               <Select.Item value={secondary} label={secondaryLabel(secondary)}>
-                <span class="text-destructive">{secondaryLabel(secondary)}</span>
+                <span class="text-red">{secondaryLabel(secondary)}</span>
               </Select.Item>
             {/if}
             {#each secondaries as option (option)}
@@ -126,9 +143,9 @@
         </Select.Content>
       </Select.Root>
     {/if}
-  {/if}
-
-  {#if duplicate || invalid}
-    <FilterItemMarks {duplicate} {invalid} />
+  {:else if ordered && reserveSecondary}
+    <!-- A primary item without secondary options keeps the column of the
+         selector: the name and its marks end where they end on the rows above -->
+    <span aria-hidden="true" class="w-2/5 shrink-0"></span>
   {/if}
 </FilterItem>

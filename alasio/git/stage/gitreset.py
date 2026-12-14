@@ -1,11 +1,16 @@
+import os
 from collections import deque
 
 import msgspec
 
+from alasio.backport import removesuffix
+from alasio.ext import env
 from alasio.ext.concurrent.threadpool import THREAD_POOL
-from alasio.ext.path.atomic import file_write
+from alasio.ext.path.atomic import atomic_read_stat, file_write
+from alasio.git.attr.attr import GitAttributes
+from alasio.git.eol import eol_convert_checkout, eol_is_text
 from alasio.git.file.gitobject import GitObjectManager
-from alasio.git.stage.hashobj import git_file_hash
+from alasio.git.stage.hashobj import blob_hash
 
 
 class FileEntry(msgspec.Struct):
@@ -288,6 +293,48 @@ class GitReset(GitObjectManager):
 
         return added, modified, deleted
 
+    def version_attrs(self, dict_file):
+        """
+        Rule engine of a version, built from the .gitattributes files of it
+
+        The builtin .gitattributes of the library is the base of the rules and
+        the files of the version override it: the same rules a pack export
+        resolves the eol of a record with, so a tree this class writes matches
+        the working tree a pack decodes to.
+
+        Args:
+            dict_file (dict[str, FileEntry]): Files of the version
+
+        Returns:
+            GitAttributes:
+        """
+        attr = GitAttributes()
+        for path, entry in dict_file.items():
+            if path == '.gitattributes':
+                root = ''
+            elif path.endswith('/.gitattributes'):
+                # "src/.gitattributes" holds the rules of "src/"
+                root = removesuffix(path, '.gitattributes')
+            else:
+                continue
+            attr.register(root=root, content=self.cat(entry.sha1).decoded)
+        return attr
+
+    def resolve_attrs(self, dict_file):
+        """
+        Resolve the attributes of every file of a version
+
+        Args:
+            dict_file (dict[str, FileEntry]): Files of the version
+
+        Returns:
+            dict[str, dict[str, str]]: {file path: attributes}, see
+                parse_gitattributes_line()
+        """
+        attr = self.version_attrs(dict_file)
+        # the keys of dict_file are the paths of the version, already unique
+        return {file.path: file.attrs_dict for file in attr.apply_files(dict_file)}
+
     @staticmethod
     def _reset_task_iter(dict_file):
         """
@@ -314,31 +361,203 @@ class GitReset(GitObjectManager):
         if dict_task:
             yield dict_task
 
-    def _reset_task_validate_files(self, dict_file):
+    def _is_file_current(self, file, attrs, data):
+        """
+        Check a working tree file holds the file of the version
+
+        The check converts nothing it does not need: a file the version does
+        not check out with CRLF is written as the blob, so its content is
+        hashed as it is; a file that holds no CR at all cannot be in the CRLF
+        form, so a lone LF of it is stale without a hash. The blob is read only
+        where the content itself has to be compared.
+
+        A file the check rejects is compared with the content the reset writes
+        before it is written: that is the only exact test for a blob git itself
+        did not normalize (a CRLF committed under a text rule, a lone CR of the
+        content), and without it the reset would write the very bytes such a
+        file already holds on every run.
+
+        Args:
+            file (FileEntry): File of the version
+            attrs (dict[str, str]): Attributes of it, see resolve_attrs()
+            data (bytes): Content of the working tree file
+
+        Returns:
+            bool: True if the working tree file is the file of the version
+        """
+        if file.mode == b'120000':
+            # a symbolic link is checked out as its target, byte for byte: the
+            # line ending rules of a text file apply to no link (the content is
+            # a plain file only where the platform checks no link out)
+            return blob_hash(data) == file.sha1
+        if attrs.get('eol') != 'crlf' or not eol_is_text(attrs, data):
+            # the reset writes the blob as it is: a file in the other line
+            # ending is replaced by it, so only the blob itself is current
+            return blob_hash(data) == file.sha1
+        if b'\r' not in data:
+            # no CRLF pair, so the LF form of the content is the content: a
+            # lone LF is the LF form, which the CRLF rule replaces, and a
+            # content without a line ending is written as it is
+            if b'\n' in data:
+                return False
+            return blob_hash(data) == file.sha1
+        blob = data.replace(b'\r\n', b'\n')
+        if blob_hash(blob) != file.sha1:
+            # the blob may be the unnormalized content itself, see above
+            return self._is_file_written(file, attrs, data)
+        # every LF of the file has to be the LF of a CRLF: the LF form of a
+        # clean CRLF file has lost exactly one byte per line
+        return data.count(b'\n') == len(data) - len(blob)
+
+    def _is_file_written(self, file, attrs, data):
+        """
+        Check a local content is the content the reset writes
+
+        Args:
+            file (FileEntry): File of the version
+            attrs (dict[str, str]): Attributes of it, see resolve_attrs()
+            data (bytes): Content of the working tree file
+
+        Returns:
+            bool: True if the reset would write the very bytes of the file
+        """
+        obj = self.cat(file.sha1)
+        if obj.type != 3:
+            # This shouldn't happen
+            return False
+        return data == eol_convert_checkout(attrs, obj.decoded)
+
+    @staticmethod
+    def _is_file_mode_current(file, mode):
+        """
+        Check whether the local mode of a file is the mode of the version
+
+        Git records no permission bits but the executable one: a 100755 file
+        has to carry the exec bits, a 100644 file none. The rule is the one the
+        pack module compares a working tree file with (JobBase._mode_matches),
+        so a tree this class writes carries the modes a pack unpack writes.
+        Windows determines executability by the file extension and cannot set
+        the exec bits, the mode always matches there.
+
+        Args:
+            file (FileEntry): File of the version
+            mode (int): st_mode of the working tree file, None when the file
+                does not exist and the reset writes it
+
+        Returns:
+            bool: True if the local mode is the mode of the version
+        """
+        if not env.POSIX:
+            return True
+        if mode is None:
+            # a file created by file_write() has no exec bit
+            return file.mode != b'100755'
+        if file.mode == b'100755':
+            return mode & 0o111 == 0o111
+        return mode & 0o111 == 0
+
+    @staticmethod
+    def _read_symlink(filepath):
+        """
+        Read the target of a symbolic link, without following it
+
+        Args:
+            filepath (str): Path to read
+
+        Returns:
+            str | None: Target of the link, None when the path is not a
+                symbolic link (a missing path or a file of another kind)
+        """
+        try:
+            return os.readlink(filepath)
+        except OSError:
+            # FileNotFoundError names a missing path, OSError(EINVAL) a path
+            # of another kind: the caller reads the path as a plain file
+            return None
+
+    @staticmethod
+    def _write_symlink(filepath, target):
+        """
+        Replace a path with a symbolic link of the given target
+
+        The path is unlinked first, a file or a link of another target in the
+        way is replaced and a missing path is no error. The parent folder is
+        created when it is missing, like file_write() does for a file.
+
+        Args:
+            filepath (str): Path of the link
+            target (bytes): Target of the link, the blob of the version
+        """
+        try:
+            os.unlink(filepath)
+        except FileNotFoundError:
+            # a missing path, or a missing parent folder
+            pass
+        target = os.fsdecode(target)
+        try:
+            os.symlink(target, filepath)
+        except FileNotFoundError:
+            # only a missing parent folder makes symlink() fail this way
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            os.symlink(target, filepath)
+
+    def _reset_task_validate_files(self, dict_file, dict_attrs, target=None):
         """
         Args:
             dict_file (dict[str, FileEntry]): files that need validate
+            dict_attrs (dict[str, dict[str, str]]): attributes of every file,
+                see resolve_attrs()
+            target (str, optional): Folder the tree is written into. Defaults
+                to None, the folder of the repo
 
         Returns:
-            dict[str, FileEntry]: files that reset, keyed by file path
+            dict[str, FileEntry]: files whose content reset, keyed by file
+                path: a file that holds the content of the version and only
+                needs its mode fixed is not written and not returned
         """
-        root = self.path
+        root = self.path if target is None else target
         # validate files
         # need_reset is keyed by the file path: one blob can be the content of
         # several paths (the empty __init__.py of every folder for example),
         # every path needs its own write, so the sha1 is not a key
         need_reset = {}
+        # a file whose content is current and whose mode is not needs one
+        # chmod, never a write of the content it already holds
+        need_chmod = {}
+        # st_mode of every file that exists, read with its content in one open
+        local_modes = {}
         for path, file in dict_file.items():
             filepath = f'{root}/{file.path}'
+            if file.mode == b'120000':
+                link_target = self._read_symlink(filepath)
+                if link_target is not None:
+                    if blob_hash(os.fsencode(link_target)) == file.sha1:
+                        # the link already holds the target of the version
+                        continue
+                    # a link of another target is stale, whatever the
+                    # platform writes
+                    need_reset[path] = file
+                    continue
+                if env.POSIX:
+                    # POSIX checks the file out as a symbolic link: a path
+                    # that is not a link is not the file of the version
+                    need_reset[path] = file
+                    continue
+                # Windows without a link: git writes the target to a plain
+                # file (core.symlinks=false), the content is checked below
             try:
-                sha1 = git_file_hash(filepath)
+                data, mode = atomic_read_stat(filepath)
             except FileNotFoundError:
                 # need to write new file
                 need_reset[path] = file
                 continue
-            if file.sha1 != sha1:
+            local_modes[path] = mode
+            if not self._is_file_current(file, dict_attrs[path], data):
                 # need to reset file
                 need_reset[path] = file
+            elif file.mode != b'120000' and not self._is_file_mode_current(file, mode):
+                # the content is current, only the mode is not
+                need_chmod[path] = file
 
         # write files
         for path, file in need_reset.items():
@@ -348,36 +567,65 @@ class GitReset(GitObjectManager):
             if obj.type != 3:
                 # This shouldn't happen
                 continue
+            if file.mode == b'120000':
+                if env.POSIX:
+                    self._write_symlink(filepath, obj.decoded)
+                else:
+                    # git checks a symlink out as a plain file on Windows
+                    # (core.symlinks=false), the target is its content
+                    try:
+                        os.unlink(filepath)
+                    except FileNotFoundError:
+                        pass
+                    file_write(filepath, obj.decoded)
+                continue
             # write, no need to be atomic
-            data = obj.decoded
-            file_write(filepath, data)
+            file_write(filepath, eol_convert_checkout(dict_attrs[path], obj.decoded))
+            # file_write() keeps the mode of an existing file and creates a
+            # new one without an exec bit: fix the mode after the write
+            if not self._is_file_mode_current(file, local_modes.get(path)):
+                os.chmod(filepath, 0o755 if file.mode == b'100755' else 0o644)
+
+        # fix modes only, the content of these files is already current
+        for path, file in need_chmod.items():
+            os.chmod(f'{root}/{file.path}', 0o755 if file.mode == b'100755' else 0o644)
 
         return need_reset
 
-    def reset_validate_files(self, dict_file):
+    def reset_validate_files(self, dict_file, target=None):
         """
         Validate local files by given `dict_file`
 
         Args:
             dict_file (dict[str, FileEntry]): files that need validate
+            target (str, optional): Folder the tree is written into. Defaults
+                to None, the folder of the repo
         """
         tasks = list(self._reset_task_iter(dict_file))
         if not tasks:
             return
+        # the attributes of the version decide the line ending a checkout
+        # writes and the form the local content is hashed in
+        dict_attrs = self.resolve_attrs(dict_file)
         if len(tasks) == 1:
-            self._reset_task_validate_files(tasks[0])
+            self._reset_task_validate_files(tasks[0], dict_attrs, target)
         else:
             with THREAD_POOL.wait_jobs() as pool:
                 for task in tasks:
-                    pool.start_thread_soon(self._reset_task_validate_files, task)
+                    pool.start_thread_soon(self._reset_task_validate_files, task, dict_attrs, target)
 
-    def git_reset_hard(self, sha1):
+    def git_reset_hard(self, sha1, target=None):
         """
         Equivalent to `git reset --hard {sha1}`
 
         Args:
             sha1 (str): commit sha1, or tree sha1, or tag sha1
+            target (str, optional): Folder the tree is written into. Defaults
+                to None, the folder of the working tree of the repo. A caller
+                that exports a version into another folder passes it: the
+                objects are still read from this repo, and the folder does not
+                have to be a repo of its own
         """
         self.read_lazy()
         dict_file = self.list_files(sha1)
-        self.reset_validate_files(dict_file)
+        self.reset_validate_files(dict_file, target=target)

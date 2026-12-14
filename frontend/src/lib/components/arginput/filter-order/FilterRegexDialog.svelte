@@ -3,6 +3,7 @@
   import { type DndEndCallbackDetail } from "$lib/components/dnd";
   import { t } from "$lib/i18n";
   import { scrollToEnd } from "$lib/use/scroll.svelte";
+  import FilterImportExport from "./FilterImportExport.svelte";
   import FilterOrderColumn from "./FilterOrderColumn.svelte";
   import FilterPopup from "./FilterPopup.svelte";
   import FilterRegexComposer from "./FilterRegexComposer.svelte";
@@ -17,6 +18,7 @@
     insertRow,
     moveItem,
     moveRow,
+    regexOutOfTable,
     removeAt,
     sameList,
     setRegexLevel,
@@ -106,9 +108,44 @@
     return decoded.get(String(item)) ?? null;
   }
 
+  /**
+   * The items that decode but name a level value outside their candidate table
+   *
+   * Such an item is not an error: the backend accepts it and the predicate
+   * simply never matches, so it does not block saving. The mark explains why
+   * the row will never match, e.g. a family the pattern reads but the level
+   * tables never declare.
+   */
+  const misfits = $derived.by(() => {
+    const out = new Set<string>();
+    for (const item of draft) {
+      const text = String(item);
+      const values = decoded.get(text);
+      if (values && regexOutOfTable(levels, values)) out.add(text);
+    }
+    return out;
+  });
+
+  /** True when a level value of the row is not offered by its candidate table */
+  function isMisfit(item: FilterOrderItemValue): boolean {
+    const text = String(item);
+    if (misfits.has(text)) return true;
+    // An item outside the draft (the import / export page) is not in the map yet
+    if (decoded.has(text)) return false;
+    if (commandSet.has(text)) return false;
+    const values = decodeRegex(pattern, text);
+    if (values === null) return false;
+    return regexOutOfTable(levels, values);
+  }
+
   /** True when the row is not readable nor a command: only removing it helps */
   function isInvalid(item: FilterOrderItemValue): boolean {
-    return valuesOf(item) === null && !commandSet.has(String(item));
+    const text = String(item);
+    if (commandSet.has(text)) return false;
+    const values = decoded.get(text);
+    if (values !== undefined) return values === null;
+    // An item outside the draft (the import / export page) is not in the map yet
+    return decodeRegex(pattern, text) === null;
   }
 
   /**
@@ -141,6 +178,7 @@
   const duplicated = $derived(duplicateIndexes(draft.map(String)));
   const hasDuplicate = $derived(duplicated.size > 0);
   const hasInvalid = $derived(draft.some((item) => isInvalid(item)));
+  // An out-of-table item is not blocked: it is legal, it only never matches
   const blocked = $derived(hasInvalid || hasDuplicate);
 
   const isDirty = $derived(!sameList(draft, value));
@@ -219,8 +257,22 @@
   {onDndEnd}
   onSave={() => onSave([...draft])}
   {onReset}
+  bodyClass="mb-2"
   overlayLabel={(item) => textOf(item)}
 >
+  {#snippet textPage({ close })}
+    <FilterImportExport
+      value={draft}
+      {isInvalid}
+      {isMisfit}
+      onImport={(next) => {
+        draft = next;
+        close();
+      }}
+      onBack={close}
+    />
+  {/snippet}
+
   {#snippet children({ dropIndicator })}
     <!-- One column, no heading: the list is the whole editor, and a heading of
          "selected" would suggest there is another column to compare with -->
@@ -247,6 +299,7 @@
               values={valuesOf(item)}
               text={textOf(item)}
               invalid={isInvalid(item)}
+              misfit={isMisfit(item)}
               duplicate={duplicated.has(index)}
               label={(value) => arg.getLabel(value)}
               onLevelChange={(name, value) => onLevelChange(index, name, value)}

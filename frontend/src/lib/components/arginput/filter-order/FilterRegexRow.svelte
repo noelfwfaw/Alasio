@@ -1,6 +1,7 @@
 <script lang="ts">
   import { type DropIndicatorState } from "$lib/components/dnd";
   import { t } from "$lib/i18n";
+  import { cn } from "$lib/utils";
   import FilterItem from "./FilterItem.svelte";
   import FilterItemMarks from "./FilterItemMarks.svelte";
   import FilterRegexLevels from "./FilterRegexLevels.svelte";
@@ -53,6 +54,8 @@
     text: string;
     /** True when the item is not decoded by the pattern */
     invalid?: boolean;
+    /** True when the item decodes but a level value is outside its table */
+    misfit?: boolean;
     /** True for the item of this row repeated from an earlier row */
     duplicate?: boolean;
     /** Label of a level value, translated through option_i18n by the caller */
@@ -73,6 +76,7 @@
     values,
     text,
     invalid = false,
+    misfit = false,
     duplicate = false,
     label,
     onLevelChange,
@@ -101,7 +105,15 @@
   {onMoveDown}
   {onRemove}
 >
-  <FilterRegexPreview {item} {invalid} />
+  <!-- The preview is the first column, the width of one level select. The marks
+       of the row pin to the right edge of that column, so a row reads
+       "item [?] level level" and the selects keep their own columns -->
+  <div class="flex min-w-0 flex-1 items-center gap-1">
+    <FilterRegexPreview {item} {invalid} {duplicate} {misfit} />
+    {#if duplicate || invalid || misfit}
+      <FilterItemMarks {duplicate} {invalid} invalidText={t.Input.FilterRegexUndecodable()} {misfit} />
+    {/if}
+  </div>
   {#if showLevels && values !== null}
     <FilterRegexLevels {levels} {values} {label} onchange={onLevelChange} />
   {:else if values !== null}
@@ -116,18 +128,23 @@
         class="flex h-6 min-w-0 flex-1 items-center rounded-md bg-accent px-1.5 text-xs"
         data-slot="filter-regex-level"
       >
-        <span class="min-w-0 flex-1 truncate text-left" class:text-muted-foreground={value === ""}>
+        <span class={cn("min-w-0 flex-1 truncate text-left", value === "" && "text-muted-foreground")}>
           {value === "" ? t.Input.FilterOrderAny() : label(value)}
         </span>
       </span>
     {/each}
   {:else}
-    <!-- A command or an unreadable item has no select to edit: the filler keeps
-         the preview at the width of one level, in line with the other rows -->
-    <span aria-hidden="true" class="min-w-0 basis-0" style:flex-grow={Math.max(levels.length, 1)}></span>
-  {/if}
-
-  {#if duplicate || invalid}
-    <FilterItemMarks {duplicate} {invalid} />
+    <!-- A command or an unreadable item has no select to edit. One empty box
+         takes the place and the width of every level: the box carries the
+         horizontal padding of a select trigger, which is what enters the flex
+         base of the column, so the item column ends where it ends on a row
+         with selects and the marks of both rows line up -->
+    {#each levels as level (level.name)}
+      <span aria-hidden="true" class="min-w-0 flex-1 px-1.5" data-slot="filter-regex-level-gap"></span>
+    {/each}
+    {#if levels.length === 0}
+      <!-- A filter with no level at all still keeps the preview at one column -->
+      <span aria-hidden="true" class="min-w-0 flex-1 px-1.5" data-slot="filter-regex-level-gap"></span>
+    {/if}
   {/if}
 </FilterItem>

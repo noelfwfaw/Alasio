@@ -1,11 +1,16 @@
+import os
+
 import msgspec
 
 from alasio.ext.cache import cached_property
+from alasio.ext.path.atomic import atomic_read_stat, file_write
+from alasio.ext.path.calc import joinnormpath
 from alasio.git.attr.attr import GitAttributes
+from alasio.git.eol import eol_convert_checkout
 from alasio.git.mock.mock_base import MockGitRepoBase
 from alasio.git.obj.obj import GitLooseObject
 from alasio.git.obj.objtag import TagObject
-from alasio.git.stage.gitreset import FileEntry
+from alasio.git.stage.gitreset import FileEntry, GitReset
 from alasio.git.stage.hashobj import blob_hash
 
 
@@ -326,6 +331,20 @@ class MockGitObject(MockGitRepoBase):
             return content.replace(b'\r\n', b'\n')
         return content
 
+    def _checkout_content(self, path, content):
+        """
+        Convert the stored LF content to the working tree content of a checkout
+
+        Args:
+            path (str): File path relative to repo root
+            content (bytes): Content stored in the blob, LF for text files
+
+        Returns:
+            bytes: Content of the working tree file
+        """
+        attrs_dict = self._gitattr.apply_files([path])[0].attrs_dict
+        return eol_convert_checkout(attrs_dict, content)
+
     def compare_commit(self, old, new):
         """
         Compare two commits and return added, modified, and deleted files.
@@ -462,6 +481,35 @@ class MockGitObject(MockGitRepoBase):
         for path, entry in files.items():
             result[path] = FileEntry(sha1=entry.blob_sha1, mode=entry.mode, path=path)
         return result
+
+    def git_reset_hard(self, sha1, target=None):
+        """
+        Write the tree of a commit, the equivalent of `git reset --hard`.
+
+        The real reset writes the blobs of the version into a working tree and
+        leaves the files that already hold their content untouched; this mock
+        does the same, so a caller of the flow sees the same tree and the same
+        idempotency of a second run.
+
+        Args:
+            sha1 (str): Commit sha1
+            target (str, optional): Folder the tree is written into. Defaults
+                to None, the path of the repo
+        """
+        root = self.path if target is None else target
+        for path, entry in self.list_files(sha1).items():
+            file = joinnormpath(root, path)
+            content = self._checkout_content(path, self.cat(entry.sha1).decoded)
+            try:
+                current, mode = atomic_read_stat(file)
+            except FileNotFoundError:
+                current, mode = None, None
+            if current != content:
+                file_write(file, content)
+            # file_write() keeps the mode of an existing file and creates a
+            # new one without an exec bit, the mode is fixed after the write
+            if not GitReset._is_file_mode_current(entry, mode):
+                os.chmod(file, 0o755 if entry.mode == b'100755' else 0o644)
 
     def list_commit_have(self, sha1, have_lookback=20):
         """

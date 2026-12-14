@@ -22,11 +22,15 @@ import {
   defaultItem,
   duplicateIndexes,
   encodeRegex,
+  formatFilterText,
+  formatTokenList,
   insertRow,
   moveItem,
   moveRow,
   primaryOf,
+  parseFilterText,
   regexCandidates,
+  regexOutOfTable,
   removeAt,
   removeItem,
   sameList,
@@ -359,22 +363,22 @@ describe("TestDefaultItem", () => {
 /** The decoder of the tests, in the javascript named group syntax */
 const RESEARCH_PATTERN = "(?<series>S[1-9])?-?(?<family>DR|PRY|agir|[BCDEGHQT])?-?(?<detail>\\d{3}|\\d\\.\\d|\\d\\d?)?";
 
-/** levels of a research filter, the keys are already decoded by the backend */
+/** levels of a research filter, normalized by the backend: most specific table first */
 const RESEARCH_LEVELS: RegexLevel[] = [
-  { name: "series", option: [{ key: {}, option: ["S8", "S9"] }] },
+  { name: "series", option: [{ match: [], option: { "": ["S8", "S9"] } }] },
   {
     name: "family",
     option: [
-      { key: {}, option: ["B", "C", "D", "Q"] },
-      { key: { series: "S9" }, option: ["B", "C", "D", "Q", "agir"] },
+      { match: ["series"], option: { S9: ["B", "C", "D", "Q", "DR", "agir", "E"] } },
+      { match: [], option: { "": ["B", "C", "D", "Q", "DR"] } },
     ],
   },
   {
     name: "detail",
     option: [
-      { key: {}, option: ["0.5", "1", "2"] },
-      { key: { family: "Q" }, option: ["0.5", "1", "2", "4"] },
-      { key: { series: "S9", family: "E" }, option: ["2", "031", "315"] },
+      { match: ["series", "family"], option: { "S9-E": ["2", "031", "315"] } },
+      { match: ["family"], option: { Q: ["0.5", "1", "2", "4"] } },
+      { match: [], option: { "": ["0.5", "1", "2"] } },
     ],
   },
 ];
@@ -436,12 +440,12 @@ describe("TestRegexCandidates", () => {
   const detail = RESEARCH_LEVELS[2];
 
   it("offers the table of the most specific matching key", () => {
-    expect(regexCandidates(family, { series: "S9" })).toEqual(["B", "C", "D", "Q", "agir"]);
+    expect(regexCandidates(family, { series: "S9" })).toEqual(["B", "C", "D", "Q", "DR", "agir", "E"]);
   });
 
   it("falls back to the table of no key", () => {
-    expect(regexCandidates(family, { series: "S8" })).toEqual(["B", "C", "D", "Q"]);
-    expect(regexCandidates(family, {})).toEqual(["B", "C", "D", "Q"]);
+    expect(regexCandidates(family, { series: "S8" })).toEqual(["B", "C", "D", "Q", "DR"]);
+    expect(regexCandidates(family, {})).toEqual(["B", "C", "D", "Q", "DR"]);
   });
 
   it("prefers the key of two levels", () => {
@@ -451,7 +455,49 @@ describe("TestRegexCandidates", () => {
   });
 
   it("offers nothing without a matching table", () => {
-    expect(regexCandidates({ name: "x", option: [{ key: { series: "S9" }, option: ["a"] }] }, {})).toEqual([]);
+    expect(regexCandidates({ name: "x", option: [{ match: ["series"], option: { S9: ["a"] } }] }, {})).toEqual([]);
+  });
+});
+
+describe("TestRegexOutOfTable", () => {
+  it("accepts an item whose every level value is offered", () => {
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "S9", family: "E", detail: "315" })).toBe(false);
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "S8", family: "Q", detail: "4" })).toBe(false);
+  });
+
+  it("accepts an unset level, it means any", () => {
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "", family: "", detail: "0.5" })).toBe(false);
+    expect(regexOutOfTable(RESEARCH_LEVELS, {})).toBe(false);
+  });
+
+  it("rejects a value only another series offers", () => {
+    // "agir" is offered by the S9 table of the family level only, so it is a
+    // value left behind by an edit of the series
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "S8", family: "agir", detail: "0.5" })).toBe(true);
+  });
+
+  it("rejects a value no table offers", () => {
+    // "PRY" is read by the pattern and declared by no table, whatever the
+    // other levels say: the predicate only ever never matches
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "S8", family: "PRY", detail: "0.5" })).toBe(true);
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "S9", family: "PRY", detail: "0.5" })).toBe(true);
+  });
+
+  it("reads the table of the most specific key", () => {
+    // The detail "4" is offered by the family Q table only, not by the fallback
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "", family: "Q", detail: "4" })).toBe(false);
+    expect(regexOutOfTable(RESEARCH_LEVELS, { series: "", family: "B", detail: "4" })).toBe(true);
+  });
+
+  it("rejects every value of a level without a matching table", () => {
+    const levels: RegexLevel[] = [{ name: "x", option: [{ match: ["series"], option: { S9: ["a"] } }] }];
+
+    expect(regexOutOfTable(levels, { series: "S8", x: "a" })).toBe(true);
+    expect(regexOutOfTable(levels, { series: "S9", x: "a" })).toBe(false);
+  });
+
+  it("has nothing to check without levels", () => {
+    expect(regexOutOfTable([], { x: "a" })).toBe(false);
   });
 });
 
@@ -470,5 +516,105 @@ describe("TestSetRegexLevel", () => {
 
   it("returns null for an item it can not read", () => {
     expect(setRegexLevel(RESEARCH_LEVELS, RESEARCH_PATTERN, "reset", "series", "S9")).toBeNull();
+  });
+});
+
+describe("TestFormatFilterText", () => {
+  it.each([
+    { items: [] as string[], format: "lines" as const, expected: "" },
+    { items: [] as string[], format: "compact" as const, expected: "" },
+    { items: ["a"], format: "lines" as const, expected: "a" },
+    { items: ["a"], format: "compact" as const, expected: "a" },
+    // One item per line, every line after the first opens with the separator
+    { items: ["a", "b"], format: "lines" as const, expected: "a\n> b" },
+    {
+      items: ["Fleet-1", "Fleet-2", "Submarine"],
+      format: "lines" as const,
+      expected: "Fleet-1\n> Fleet-2\n> Submarine",
+    },
+    // The compact form joins everything on one line
+    { items: ["a", "b"], format: "compact" as const, expected: "a > b" },
+    {
+      items: ["Fleet-1", "Fleet-2", "Submarine"],
+      format: "compact" as const,
+      expected: "Fleet-1 > Fleet-2 > Submarine",
+    },
+    {
+      items: ["PlateT4-gun", "BookT3-red", "Chip"],
+      format: "compact" as const,
+      expected: "PlateT4-gun > BookT3-red > Chip",
+    },
+    { items: ["UrgentCube-1:30", "shortest"], format: "compact" as const, expected: "UrgentCube-1:30 > shortest" },
+  ])("writes $expected for $format", ({ items, format, expected }) => {
+    expect(formatFilterText(items, format)).toBe(expected);
+  });
+});
+
+describe("TestFormatTokenList", () => {
+  it.each([
+    { tokens: [] as string[], expected: "" },
+    { tokens: ["a"], expected: "a" },
+    { tokens: ["a", "b"], expected: "a、b" },
+    { tokens: ["a", "b", "c"], expected: "a、b、c" },
+    // More than three: the rest is an ellipsis
+    { tokens: ["a", "b", "c", "d"], expected: "a、b、c…" },
+    // Duplicates are dropped, the first-seen order is kept
+    { tokens: ["b", "a", "b", "c"], expected: "b、a、c" },
+  ])("writes $expected", ({ tokens, expected }) => {
+    expect(formatTokenList(tokens)).toBe(expected);
+  });
+
+  it("honours a custom limit", () => {
+    expect(formatTokenList(["a", "b", "c"], 2)).toBe("a、b…");
+  });
+});
+
+describe("TestParseFilterText", () => {
+  it.each([
+    // Separators
+    { text: "", expected: [] as string[] },
+    { text: "   ", expected: [] },
+    { text: "> >", expected: [] },
+    { text: "a", expected: ["a"] },
+    { text: "a > b", expected: ["a", "b"] },
+    { text: "a>b>c", expected: ["a", "b", "c"] },
+    { text: "a\nb\r\nc", expected: ["a", "b", "c"] },
+    { text: " a > > b > ", expected: ["a", "b"] },
+    // Look-alike characters are folded to ">"
+    { text: "a ＞ b", expected: ["a", "b"] },
+    { text: "a ﹥ b", expected: ["a", "b"] },
+    { text: "a › b » c", expected: ["a", "b", "c"] },
+    { text: "a ❯ b ❱ c ❭ 〉 d", expected: ["a", "b", "c", "d"] },
+    { text: "a ⟩ b 〉 c", expected: ["a", "b", "c"] },
+    { text: "a 》 b", expected: ["a", "b"] },
+    // Not separators
+    { text: "a → b", expected: ["a → b"] },
+    { text: "a ⇒ b ➡ c", expected: ["a ⇒ b ➡ c"] },
+    { text: "a ≥ b", expected: ["a ≥ b"] },
+    { text: "a -> b", expected: ["a -", "b"] },
+    // Invisible characters
+    { text: "a\u200B > \uFEFFb", expected: ["a", "b"] },
+    // Duplicates and order are kept
+    { text: "a > b > a", expected: ["a", "b", "a"] },
+    // Item internal separators are kept
+    { text: "PlateT4-gun > BookT3-red", expected: ["PlateT4-gun", "BookT3-red"] },
+    { text: "S9-E-315 > reset", expected: ["S9-E-315", "reset"] },
+    // Unicode
+    { text: "你好 ＞ 世界", expected: ["你好", "世界"] },
+  ])("parses $text", ({ text, expected }) => {
+    expect(parseFilterText(text)).toEqual(expected);
+  });
+
+  it("keeps a look-alike character that is part of an item split", () => {
+    // Documented tradeoff: the character is read as a separator
+    expect(parseFilterText("A＞B")).toEqual(["A", "B"]);
+  });
+
+  it("round trips a value without look-alike characters", () => {
+    const items = ["Fleet-1", "Fleet-2", "Submarine"];
+    for (const format of ["lines", "compact"] as const) {
+      expect(parseFilterText(formatFilterText(items, format))).toEqual(items);
+      expect(parseFilterText(formatFilterText([], format))).toEqual([]);
+    }
   });
 });

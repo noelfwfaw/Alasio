@@ -373,10 +373,16 @@ export const ANY_ITEM = "\u0000any";
 /** The level values of one item, an unset level is the empty string */
 export type RegexValues = Record<string, string>;
 
-/** One candidate table entry of a level: the level values it is keyed by */
-export type RegexLevelEntry = { key: RegexValues; option: string[] };
+/** One candidate table of a level: the match it is keyed by and its keys */
+export type RegexLevelEntry = { match: string[]; option: Record<string, string[]> };
 
-/** One level of a dt="filter-regex", already normalized by the backend */
+/**
+ * One level of a dt="filter-regex", already normalized by the backend
+ *
+ * The tables are ordered from the most specific match to the fallback of the
+ * level, and a key is the values of its match joined by the separator, the same
+ * way `encodeRegex` joins the selection.
+ */
 export type RegexLevel = { name: string; option: RegexLevelEntry[] };
 
 /**
@@ -450,27 +456,144 @@ export function encodeRegex(levels: readonly RegexLevel[], values: RegexValues):
 /**
  * The candidates of one level for the current selection.
  *
- * Every table entry whose key is covered by the selection applies; the one
- * keyed by the most levels wins, and the entry keyed by nothing is the fallback
- * of the level. The value already selected is always offered, so a stored item
- * that is not a candidate anymore stays selectable.
+ * The tables arrive ordered from the most specific match to the fallback of the
+ * level, so the first table the selection is written with is the one to show.
+ * A key is the values of its match joined the way the backend wrote it, all of
+ * them non-empty, so a table whose match names an unset level can never hit.
  *
  * @param level The level
  * @param values The value of every level
  * @returns The candidates of this level
  */
 export function regexCandidates(level: RegexLevel, values: RegexValues): string[] {
-  let best: RegexLevelEntry | null = null;
-  let bestSize = -1;
-  for (const entry of level.option ?? []) {
-    const names = Object.keys(entry.key);
-    if (names.some((name) => (values[name] ?? "") !== entry.key[name])) continue;
-    if (names.length > bestSize) {
-      best = entry;
-      bestSize = names.length;
-    }
+  for (const table of level.option ?? []) {
+    const key = (table.match ?? []).map((name) => values[name] ?? "").join(SECONDARY_SEPARATOR);
+    const candidates = table.option[key];
+    if (candidates) return [...candidates];
   }
-  return best ? [...best.option] : [];
+  return [];
+}
+
+/**
+ * True when a decoded item names a value its level's candidate table does not
+ * offer.
+ *
+ * A value outside the tables is not an error: the predicate simply never
+ * matches, and the backend accepts such a value as well. The editor marks it
+ * so a value left behind by an edit of another level is visible instead of
+ * looking like one the table offers.
+ *
+ * @param levels The levels of the arg, in the declared order
+ * @param values The value of every level
+ * @returns True when a set level value is not a candidate of its level
+ */
+export function regexOutOfTable(levels: readonly RegexLevel[], values: RegexValues): boolean {
+  return levels.some((level) => {
+    const value = values[level.name] ?? "";
+    // An unset level means "any", which every table offers
+    if (value === "") return false;
+    return !regexCandidates(level, values).includes(value);
+  });
+}
+
+/**
+ * The item separator of the import / export text
+ *
+ * The editor writes the raw items as `item1 > item2`, the same `>` the yaml
+ * default value of the arg is written with.
+ */
+export const TEXT_SEPARATOR = " > ";
+
+/**
+ * The text formats of the import / export page
+ *
+ * Both read back with parseFilterText(), so the text of one format can be
+ * pasted into the page whatever format it shows.
+ *
+ * - lines: one item per line, every line after the first starts with "> "
+ * - compact: every item on one line, joined by " > "
+ */
+export type FilterTextFormat = "lines" | "compact";
+
+/** The format the import / export page opens with */
+export const DEFAULT_FILTER_TEXT_FORMAT: FilterTextFormat = "lines";
+
+/** The prefix of an item in the "lines" format, on every line but the first */
+export const LINE_PREFIX = "> ";
+
+/**
+ * The look-alike characters, folded to ">" before the split
+ *
+ * Every character a human eye reads as `>`: the fullwidth and small forms, the
+ * angle quotes, the angle brackets and the Chinese book title mark. Arrows
+ * (they have a shaft), comparison operators (`>=`, `>>`) and ASCII arrow
+ * spellings (`->`) are deliberately absent, they are not confusable glyphs.
+ *
+ * `>` itself is not in the class, it is already the separator. A character that
+ * is part of an item is folded as well.
+ */
+const LOOK_ALIKE = /[＞﹥›»❯❱❭⟩〉〉》]/g;
+
+/**
+ * Invisible characters that never belong to an item
+ *
+ * A text copied from a browser or a document carries zero width spaces, a BOM,
+ * direction marks and emoji variation selectors. They survive trim() and would
+ * make an otherwise correct item unreadable.
+ */
+const INVISIBLE = /[\u00AD\u180E\u200B-\u200F\u2060-\u2064\uFE00-\uFE0F\uFEFF]/g;
+
+/**
+ * Format the items of a filter value as the text of the import / export page.
+ *
+ * The items are written as they are stored: no translation, no escaping, no
+ * quotes. The order is the value order, nothing is sorted.
+ *
+ * @param items The items of the value
+ * @param format The text format, one item per line or the compact form
+ * @returns The raw items in that format
+ */
+export function formatFilterText(items: readonly any[], format: FilterTextFormat): string {
+  const list = items.map(String);
+  if (format === "lines") {
+    return list.map((item, index) => (index === 0 ? item : `${LINE_PREFIX}${item}`)).join("\n");
+  }
+  return list.join(TEXT_SEPARATOR);
+}
+
+/**
+ * A short list of tokens for a tooltip, e.g. "Foo、Bar…"
+ *
+ * The tokens are deduplicated and kept in their first-seen order, so the list
+ * reads the same as the order of the value rather than alphabetical.
+ *
+ * @param tokens The tokens to list
+ * @param max Most tokens to write before the ellipsis
+ * @returns The joined tokens, empty for an empty list
+ */
+export function formatTokenList(tokens: readonly any[], max = 3): string {
+  const unique = [...new Set(tokens.map(String))];
+  return unique.slice(0, max).join("、") + (unique.length > max ? "…" : "");
+}
+
+/**
+ * Parse the text of the import / export page into items.
+ *
+ * Every look-alike character is read as ">", then the text is split on ">" and
+ * on newlines, so one item per line works as well. Whitespace and invisible
+ * characters around an item are dropped, empty items are ignored, the order and
+ * the duplicates are kept as they are.
+ *
+ * @param text The text of the textarea
+ * @returns The items in text order, duplicates and invalid items included
+ */
+export function parseFilterText(text: string): string[] {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(LOOK_ALIKE, ">")
+    .split(/[>\n]/)
+    .map((item) => item.replace(INVISIBLE, "").trim())
+    .filter((item) => item !== "");
 }
 
 /**

@@ -14,7 +14,8 @@ from alasio.config.const import DataInconsistent
 from alasio.config.entry.mod import Mod
 from alasio.config.entry.mod_entry import ModEntry
 from alasio.config.entry.model import ConfigSetEvent
-from alasio.config.repair.worker import WorkerRepair
+from alasio.config.migrate.runner import migrate_config
+from alasio.config.sweep.worker import WorkerSweep
 from alasio.config.table.config import AlasioConfigTable, ConfigRow
 from alasio.config.table.key import AlasioKeyTable
 from alasio.db.conn import SQLITE_POOL
@@ -90,7 +91,7 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             '_dict_row',
             '_dict_group',
             '_modified',
-            '_repair',
+            '_sweep',
             '_override_config',
             '_override_const',
             '_override_prev_config',
@@ -119,12 +120,12 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         except AttributeError:
             raise DataInconsistent(f'{self.__class__.__name__} has no "entry" defined') from None
         self.mod = Mod(entry)
-        # Repair of the stored rows, run in a thread of this process: the values
+        # Sweep of the stored rows, run in a thread of this process: the values
         # a task reads are the ones a pass would write, so the write-back does
         # not have to finish before the task starts.
         # None until the scheduler asks for the one pass of this process, see
-        # request_repair(): a config nothing repairs never builds it.
-        self._repair: "Union[WorkerRepair, None]" = None
+        # request_sweep(): a config nothing sweeps never builds it.
+        self._sweep: "Union[WorkerSweep, None]" = None
         # Task to run and bind.
         # Task means the name of the function to run in AzurLaneAutoScript class.
         self.task = task
@@ -212,6 +213,21 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
                 return
             # reduce global pool size to 1, so sqlite connection can be consistent
             SQLITE_POOL.pool_size = 1
+            # The key table is the record the whole load trusts: it claims the
+            # config for this mod and records whether the rows belong to
+            # another one. Read before the rows (and before the migration
+            # below writes any), once per load; release() drops the answer with
+            # the rest of the cache
+            mismatch = self._mod_mismatch
+            # The stored data follows the files this process serves: the backend
+            # runs the same pass at its startup, a worker that starts between
+            # the update and the restart serving it brings the rows itself. The
+            # chains are idempotent (a converged config answers with a few key
+            # reads), and the pass never raises: a failure is logged and the
+            # rows are read as they are. It runs under this lock with the pool
+            # already reduced, so the snapshot below reads what it wrote
+            if not mismatch:
+                migrate_config(self.mod, self.config_name)
             # cache config rows
             table = AlasioConfigTable(self.config_name)
             with table.cursor() as c:
@@ -225,11 +241,6 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
                 dict_row[key] = row.value
             self._dict_row = dict_row
             self._dict_group = {}
-            # check mod: claim a new config for this mod and record whether the
-            # rows belong to another one. Read here, under the lock and once per
-            # load, because the key table is the record the whole load trusts;
-            # release() drops the answer with the rest of the cache
-            _ = self._mod_mismatch
             # finish
             self._config_cached = True
 
@@ -269,7 +280,7 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         """
         Whether this config records another mod than the one it is loaded with.
 
-        A config of another mod is not repaired: the models of this mod would
+        A config of another mod is not swept: the models of this mod would
         write rows that mod wrote, so the read path keeps its fallback value and
         no pass rewrites or deletes them. A config without a recorded mod is
         claimed for this mod instead, which is the side effect of the read path
@@ -288,7 +299,7 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         # wrong mod
         if mod_name != self.mod.name:
             logger.warning(f'Loading config="{self.config_name}" mod="{mod_name}" as mod="{self.mod.name}", '
-                           f'maybe wrong config? Config data repair is skipped for it.')
+                           f'maybe wrong config? Config data sweep is skipped for it.')
             return True
         return False
 
@@ -296,8 +307,8 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         """
         Load the config of the current task
 
-        Binding only reads: it never repairs. The worker scheduler asks for the
-        repair of the stored rows explicitly, see request_repair(), so a config
+        Binding only reads: it never sweeps. The worker scheduler asks for the
+        sweep of the stored rows explicitly, see request_sweep(), so a config
         constructed directly by a test or a dev tool does not write.
 
         Args:
@@ -348,9 +359,9 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             # reset class specific cache
             cached_property.pop(self, 'bound')
 
-    def request_repair(self):
+    def request_sweep(self):
         """
-        Repair the stored rows of this config beside the task that started
+        Sweep the stored rows of this config beside the task that started
 
         The worker scheduler calls this at the first task start of the
         process: the task keeps the values it has already read, and the pass
@@ -359,25 +370,24 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         constructed config, in a test or a dev tool, must not write.
 
         The pass and the worker that runs it are built on the first call, not
-        in the constructor: a config that never asks for a repair never holds
+        in the constructor: a config that never asks for a sweep never holds
         one. Later calls do nothing. A template config is read only and never
-        repairs. A config whose key table records another mod is not repaired
-        either: the models of this mod would write rows that belong to the
-        other one, so a wrong config stays as it is until it is loaded with
-        its own mod.
+        sweeps. A config whose key table records another mod is not swept either:
+        the models of this mod would write rows that belong to the other one, so
+        a wrong config stays as it is until it is loaded with its own mod.
         """
         if self.is_template_config:
             return
         with self._lock:
             if self._mod_mismatch:
-                # the check has already warned at load; repairing would turn
+                # the check has already warned at load; sweeping would turn
                 # a config of another mod into rows this mod would write
                 return
-            if self._repair is None:
-                self._repair = WorkerRepair(self.mod, self.config_name)
+            if self._sweep is None:
+                self._sweep = WorkerSweep(self.mod, self.config_name)
             # release() clears the snapshot and takes the same lock, so the
-            # pass copies a complete table, see WorkerRepair.request()
-            self._repair.request(self._dict_row)
+            # pass copies a complete table, see WorkerSweep.request()
+            self._sweep.request(self._dict_row)
 
     def _cross_get_group(self, task, group):
         """

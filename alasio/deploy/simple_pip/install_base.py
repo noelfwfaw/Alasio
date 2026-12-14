@@ -9,7 +9,7 @@ with, every one pinned to an exact version -- the file style the mod entry
 names (ModEntry.requirements_file, see
 alasio.deploy.simple_pip.parse_req). The distributions a mod updates by pack are declared on its entry
 (mod.entry.pack_deps, an entry attribute like mirrors); the other
-pins install with pip, by the flow of the caller. install_pack() hands every
+pins install with pip. install_pack() hands every
 declared pin to the pack channel of the mod, one distribution at a time
 (PipPack and the deploy job machine): the job updates a different local
 version and validates the files when the version is already there, so a
@@ -18,20 +18,30 @@ the packdep snapshot of the packed tree: a declared dependency without a
 usable snapshot entry is refused, and the dependency channel latest.pack is
 never requested.
 
+install_pip() installs the pins install_pack() does not own, from the PyPI
+simple index of the mod (entry.pypi_mirrors). The two channels are the two
+siblings of the deploy layer, PipPack and PipPypi, and one call of either
+reconciles one distribution: install_pack() hands a declared pin to its pack
+channel, install_pip() hands the other pins to PipPypi, which downloads the
+wheel from the index and installs it with SimplePip. The folder is listed
+before the pip channel is imported: a pin whose installation records its
+version as text is answered by that listing, so a mod that is already at its
+dependencies never imports the channel.
+
 Usage:
     install = InstallBase(mod, site_packages)
     print(await install._dict_update)  # {'httpx': '0.28.1'}
+    print(await install._dict_pip)     # {'numpy': '2.1.0'}
     await install.install_pack()       # {'httpx': True}
+    await install.install_pip()        # {'numpy': True}
 """
 
 import trio
 
 from alasio.deploy.httpclient.probe_mirrors import AllMirrorsFailedError
-from alasio.deploy.pack.packdep import PackDep
 from alasio.deploy.simple_pip.parse_req import Requirements
 from alasio.deploy.simple_pip.pip_list import DIST_INFO_SUFFIX, PipList, normalize_name
-from alasio.deploy.simple_pip.pip_pack import PipPack
-from alasio.ext.cache import cached_property_async
+from alasio.ext.cache import AsyncCacheOperation, cached_property_async
 from alasio.ext.path import PathStr
 from alasio.ext.path.atomic import atomic_read_text
 from alasio.logger import logger
@@ -42,20 +52,22 @@ class InstallBase:
     The dependency install of one mod.
 
     One instance is one read of the environment: its cached properties
-    (_requirements_deps, _dict_update and _packdep, see
+    (_requirements_deps, _dict_update, _dict_pip and _packdep, see
     cached_property_async) read the requirements file of the mod, the
-    declared pins and the dependency snapshot of its packed tree once and
-    cache the result, so the instance has to be created after the tree of the
-    mod is at the version whose pins are installed -- the flow of a mod
-    update applies the tree first, then installs the dependencies of its new
-    version. install_pack() reconciles the declared pins of that same read;
+    declared pins, the other pins of the file and the dependency snapshot of
+    its packed tree once and cache the result, so the instance has to be
+    created after the tree of the mod is at the version whose pins are
+    installed -- the flow of a mod update applies the tree first, then
+    installs the dependencies of its new version. install_pack() reconciles the
+    declared pins of that same read and install_pip() the other pins;
     the snapshot is the only version source of those pins, so a missing or
     damaged packdep refuses the declared dependencies instead of falling back
     to the online channel. A caller that wants to re-check after the installs
     (e.g. to report what is left for pip) creates a new instance.
     cleanup_dist_info() reconciles the metadata directories of the
     site-packages folder with the requirements pins after the whole
-    dependency reconciliation, see the method.
+    dependency reconciliation (install_pack() and install_pip() both
+    included), see the method.
 
     Attributes:
         mod (Mod): The mounted mod, its entry carries the requirements
@@ -140,6 +152,8 @@ class InstallBase:
             dict[str, LatestInfo]: PEP 503 name -> published version and
                 index checksum, empty when the tree has no usable snapshot
         """
+        from alasio.deploy.pack.packdep import PackDep
+
         return await trio.to_thread.run_sync(PackDep.read, self.mod.root)
 
     @cached_property_async
@@ -170,6 +184,124 @@ class InstallBase:
             for name, version in pins.items()
             if name in names
         }
+
+    @cached_property_async
+    async def _dict_pip(self):
+        """
+        The pins of the requirements file of the mod that install_pack() does
+        not own.
+
+        It is read from the two other cached reads of the instance: the pins
+        of the file and the pins the entry declares for pack updates. The two
+        views together are the whole file, so every pin is installed by
+        exactly one channel.
+
+        Returns:
+            dict[str, str]: PEP 503 normalized name -> pinned version, e.g.
+                {'numpy': '2.1.0'}. Empty when every pin is a pack updated
+                one
+        """
+        pins = await self._requirements_deps
+        pack = await self._dict_update
+        return {
+            name: version
+            for name, version in pins.items()
+            if name not in pack
+        }
+
+    async def install_pip(self):
+        """
+        Install the requirements pins of the pip channel.
+
+        The pins the entry does not declare for pack updates are reconciled
+        against the site-packages folder before the channel is imported: the
+        folder is listed once (PipList), and a pin whose installation records
+        exactly its version text is reported True. The folder usually records
+        the pins of the file as they are written, so the ordinary run of a mod
+        that is already at its dependencies reads the folder and stops there --
+        PipPypi, and the download and install layer behind it, is imported only
+        for a pin the folder does not record.
+
+        The other pins are handed to PipPypi one distribution at a time, the
+        sibling of the PipPack flow install_pack() runs: PipPypi downloads the
+        wheel of the pin from the PyPI simple index of the mod and installs it
+        with SimplePip, the one installer of the client. The listing of the
+        folder above is set on the channel instance, so the folder is scanned
+        once for the whole call rather than once here and once in the channel,
+        and the instance probes the interpreter and builds the fetcher of the
+        index once for every missing pin. The instance is closed when the pins
+        are done. A pin of another version is installed over the old one; a pin
+        whose text differs but names the same version ('1.0' against '1.0.0')
+        is reported True by PipPypi from that listing, under the PEP 440 rule,
+        without a request.
+
+        The version of a pin is installed as it is pinned: nothing is
+        resolved, no dependency of a pin is read, so a requirements file that
+        does not pin its whole closure leaves the missing names to the
+        environment. A pin without a version (a range, a url, a local path)
+        is not part of the channel, the parser drops it.
+
+        A failure of one pin is logged and reported False, the others
+        continue. A file the running process holds open (a .pyd on Windows)
+        is left by the uninstall and replaced by the new installation where
+        the system allows it: the same rule as a pack install, which also
+        writes the environment of this process before the handover restarts
+        it.
+
+        Returns:
+            dict[str, bool]: PEP 503 normalized name -> True when the
+                distribution is at the pinned version after the call, False
+                when its install failed (the next call retries). Empty when
+                the mod pins nothing outside pack_deps
+
+        Raises:
+            ValueError: When a pin is missing and the mod declares no usable
+                pypi mirrors (PipPypi refuses it), or the requirements file
+                pins two versions of one name (Requirements)
+        """
+        deps = await self._dict_pip
+        if not deps:
+            return {}
+        # The folder usually holds the pins as they are written, so the text
+        # compare answers them before the channel is imported. The pins the
+        # folder does answer need no index, no request and no parse.
+        pip_list = PipList(self.site_packages)
+        listing = await trio.to_thread.run_sync(pip_list.list)
+        out = {}
+        pending = {}
+        for name, version in deps.items():
+            dist = listing.get(name)
+            if dist is not None and dist.metadata_version == version:
+                logger.info(f'The dependency "{name}=={version}" is already installed')
+                out[name] = True
+            else:
+                pending[name] = version
+        if not pending:
+            return out
+
+        from alasio.deploy.simple_pip.pip_pypi import PipPypi
+
+        # The listing above answers the install decisions of the channel too:
+        # the mapping is set on the cached property instead of scanning the
+        # folder again. One instance serves every missing pin, it probes the
+        # interpreter once and reuses one fetcher, see PipPypi
+        versions = {name: dist.metadata_version for name, dist in listing.items()}
+        pypi = PipPypi(self.mod, client=self.client)
+        AsyncCacheOperation.set(pypi, 'installed', versions)
+        try:
+            for name, version in pending.items():
+                try:
+                    ok = await pypi.install(name, version)
+                except install_errors() as e:
+                    # a failure of one distribution must not stop the others
+                    logger.warning(f'Failed to install "{name}=={version}": {e}')
+                    ok = False
+                out[name] = ok
+        finally:
+            # the client the fetcher created for itself goes with the run; an
+            # injected client belongs to the caller and is never closed
+            await pypi.aclose()
+        return out
 
     async def install_pack(self):
         """
@@ -203,6 +335,8 @@ class InstallBase:
         # version with importlib.metadata at import time, which the
         # in-memory filesystem of the tests cannot answer
         import httpx2
+
+        from alasio.deploy.simple_pip.pip_pack import PipPack
 
         packdep = await self._packdep
         pack = PipPack(self.mod, self.site_packages, client=self.client)
@@ -261,6 +395,35 @@ class InstallBase:
             removed.extend(await trio.to_thread.run_sync(
                 _cleanup_dist_info, listing, name, version))
         return sorted(removed)
+
+
+def install_errors():
+    """
+    The errors a failed install of the pip channel raises.
+
+    The exception list of the handler of install_pip(). The expression of an
+    except clause is evaluated only when an exception reaches it, so the
+    modules that define the errors are imported here rather than with the
+    module: a run whose pins are all installed never loads the zip / csv
+    handlers or the http client of the install.
+
+    httpx2 is imported lazily in the places that catch its errors, see the
+    note of alasio.deploy.pack.job: the package resolves its own version with
+    importlib.metadata at import time, which the in-memory filesystem of the
+    tests cannot answer.
+
+    Returns:
+        tuple: Exception classes to catch around one install
+    """
+    import csv
+    import zipfile
+
+    import httpx2
+
+    return (
+        ValueError, OSError, csv.Error, zipfile.BadZipFile,
+        httpx2.HTTPError, AllMirrorsFailedError,
+    )
 
 
 def _cleanup_dist_info(listing, name, keep_version):
