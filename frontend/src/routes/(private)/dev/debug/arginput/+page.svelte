@@ -204,7 +204,7 @@
     // entry (amber copy mark, saving blocked), and a name long enough to
     // truncate.
     FilterOrder: makeCard(
-      info("FilterOrder", "Filter Order", "dt=filter-order / -item / -pair · pills + transfer-style editor"),
+      info("FilterOrder", "Filter Order", "dt=filter-order / -select / -pair / -group · pills + transfer-style editor"),
       {
         FilterOrder: {
           Order: arg("FilterOrder", "Order", "filter-order", ["Fleet-1", "Fleet-2", "Submarine"], {
@@ -296,10 +296,10 @@
           ),
         },
         FilterOrderItem: {
-          // dt=filter-order-item: every primary item of the value carries one of
+          // dt=filter-order-select: every primary item of the value carries one of
           // its own options as "item-option", the primary item is used once
-          Item: arg("FilterOrder", "Item", "filter-order-item", ["PlateT4-gun", "BookT3-red", "Chip"], {
-            name: "filter-order-item",
+          Item: arg("FilterOrder", "Item", "filter-order-select", ["PlateT4-gun", "BookT3-red", "Chip"], {
+            name: "filter-order-select",
             help: "PlateT4 and BookT3 pick a type, Chip has none; the editor changes it in place",
             option: ["PlateT4", "BookT3", "Chip", "PR"],
             option_dict: {
@@ -315,7 +315,7 @@
           ItemEdge: arg(
             "FilterOrder",
             "ItemEdge",
-            "filter-order-item",
+            "filter-order-select",
             [
               "PlateT4-gun",
               "BookT3-red",
@@ -340,7 +340,7 @@
               "BookT2-red",
             ],
             {
-              name: "filter-order-item (edge)",
+              name: "filter-order-select (edge)",
               help: "PlateT4-gun repeats, Gone and RemovedItem are not in option, BookT2-gold is not declared, the last names are long",
               option: [
                 "PlateT4",
@@ -438,6 +438,67 @@
                 GearDesignPlanT3: ["OrdnanceTestingReportT3", "DevelopmentMaterialT3", "cl"],
               },
               option_command: ["shortest"],
+              layout: "vert",
+            },
+          ),
+        },
+        FilterOrderGroup: {
+          // dt=filter-order-group: the value is the option itself ("RedT4", not
+          // "BookT4-red"), and options are unique across groups so a stored
+          // option maps back to one group. The unused column groups the
+          // unselected options under their group, the optionCommand are its last
+          // group. BookT4 is fully selected, so its header stays at 0/4 with no
+          // row under it
+          Group: arg(
+            "FilterOrder",
+            "Group",
+            "filter-order-group",
+            ["SameT4", "RedT4", "BlueT4", "YellowT4", "SameT3", "BlueT2", "Major", "first"],
+            {
+              name: "filter-order-group",
+              help: "Options are unique across groups and stored as themselves; BookT4 is fully selected and keeps its 0/4 header",
+              option: ["BookT4", "BookT3", "BookT2", "BookT1", "Major", "DailyChip"],
+              option_dict: {
+                BookT4: ["SameT4", "RedT4", "BlueT4", "YellowT4"],
+                BookT3: ["SameT3", "RedT3", "BlueT3", "YellowT3"],
+                BookT2: ["SameT2", "RedT2", "BlueT2", "YellowT2"],
+                BookT1: ["SameT1", "RedT1", "BlueT1", "YellowT1"],
+              },
+              option_command: ["first"],
+              layout: "vert",
+            },
+          ),
+          // An option repeated (RedT4), an entry outside the definition (Gone),
+          // an undeclared command (reset) and long names; first is declared, so
+          // it stays a legal entry next to them
+          GroupEdge: arg(
+            "FilterOrder",
+            "GroupEdge",
+            "filter-order-group",
+            [
+              "RedT4",
+              "RedT4",
+              "Gone",
+              "Major",
+              "first",
+              "reset",
+              "YellowT3",
+              "OrdnanceTestingReportT3",
+              "BlueT2",
+              "BlueT2",
+              "DevelopmentMaterialT3",
+            ],
+            {
+              name: "filter-order-group (edge)",
+              help: "RedT4 and BlueT2 repeat, Gone is not an option, reset is not a declared command, the last names are long",
+              option: ["BookT4", "BookT3", "BookT2", "BookT1", "Major", "DailyChip"],
+              option_dict: {
+                BookT4: ["SameT4", "RedT4", "BlueT4"],
+                BookT3: ["SameT3", "RedT3", "YellowT3"],
+                BookT2: ["SameT2", "BlueT2"],
+                BookT1: ["SameT1"],
+              },
+              option_command: ["first"],
               layout: "vert",
             },
           ),

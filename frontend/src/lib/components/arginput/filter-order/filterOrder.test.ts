@@ -24,7 +24,12 @@ import {
   encodeRegex,
   formatFilterText,
   formatTokenList,
+  hasSecondary,
+  hasTokens,
   insertRow,
+  isGrouped,
+  isOptionGroup,
+  isTwoLevel,
   moveItem,
   moveRow,
   primaryOf,
@@ -303,7 +308,7 @@ describe("TestValidItems", () => {
         PlateT4: ["gun", "general"],
         BookT3: ["red"],
       },
-      "filter-order-item",
+      "filter-order-select",
       null,
     );
 
@@ -319,9 +324,29 @@ describe("TestValidItems", () => {
     expect([...valid]).toEqual(["BookT3-red", "BookT3-blue"]);
   });
 
+  it("lists the options themselves for a filter-order-group", () => {
+    // The value of a filter-order-group stores the option, not "item-option"
+    const valid = validItems(["BookT3"], { BookT3: ["RedT3", "BlueT3"] }, "filter-order-group", null);
+
+    expect([...valid]).toEqual(["RedT3", "BlueT3"]);
+    expect(valid.has("BookT3-RedT3")).toBe(false);
+  });
+
+  it("keeps a primary without options as itself in a filter-order-group", () => {
+    const valid = validItems(["Major", "BookT3"], { BookT3: ["RedT3"] }, "filter-order-group", null);
+
+    expect([...valid]).toEqual(["Major", "RedT3"]);
+  });
+
   it("includes the optionCommand of a filter-order-pair", () => {
     // A command is stored as itself, so a value holding it is not invalid
     const valid = validItems(["Major"], null, "filter-order-pair", ["shortest"]);
+
+    expect([...valid]).toEqual(["Major", "shortest"]);
+  });
+
+  it("includes the optionCommand of a filter-order-group", () => {
+    const valid = validItems(["Major"], null, "filter-order-group", ["shortest"]);
 
     expect([...valid]).toEqual(["Major", "shortest"]);
   });
@@ -339,13 +364,28 @@ describe("TestValidItems", () => {
   });
 
   it("requires the secondary option of a primary that declares one", () => {
-    const valid = validItems(["PlateT4"], { PlateT4: ["gun"] }, "filter-order-item", null);
+    const valid = validItems(["PlateT4"], { PlateT4: ["gun"] }, "filter-order-select", null);
 
     expect(valid.has("PlateT4")).toBe(false);
   });
 
   it("accepts the items of the legacy filter-order as str", () => {
     expect([...validItems([1, 2], null, "filter-order", null)]).toEqual(["1", "2"]);
+  });
+});
+
+describe("TestDtPredicates", () => {
+  it.each([
+    ["filter-order", false, false, false, false, false],
+    ["filter-order-select", true, true, false, false, false],
+    ["filter-order-pair", true, false, true, false, true],
+    ["filter-order-group", false, false, true, true, true],
+  ])("classifies %s", (dt, twoLevel, secondary, grouped, optionGroup, tokens) => {
+    expect(isTwoLevel(dt)).toBe(twoLevel);
+    expect(hasSecondary(dt)).toBe(secondary);
+    expect(isGrouped(dt)).toBe(grouped);
+    expect(isOptionGroup(dt)).toBe(optionGroup);
+    expect(hasTokens(dt)).toBe(tokens);
   });
 });
 

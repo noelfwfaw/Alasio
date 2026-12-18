@@ -44,6 +44,10 @@ Usage:
 
     from alasio.deploy_dev.main import DeployServer
     await DeployServer().run()
+
+Example config files and a CI workflow are in `alasio/deploy_dev/example`:
+`packconfig.yml` is a pack config with every field, `packgen.yml` is a
+GitHub Actions workflow that runs `alasio.deploy_dev.main_ci`.
 """
 
 import argparse
@@ -383,10 +387,10 @@ class DeployServer:
             ConfigError: If the run refuses a value the reader did not check
             RunDirError: If the run directory is not usable
         """
-        runner = self.runner_class(kind)(client=self.client)
+        runner = self.runner_class(kind)(config, client=self.client)
         workspace = config.data.workspace_name
         async with ChannelLock(workspace).alocked():
-            return await runner.run_config(config, steps=steps)
+            return await runner.run_config(steps=steps)
 
     @staticmethod
     def write_template():

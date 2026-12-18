@@ -55,7 +55,8 @@ from typing import List
 
 import msgspec
 
-from alasio.deploy_dev.pack_server.publish.common import MANIFEST_KEY, ancestor_folders
+from alasio.deploy_dev.pack_server.publish.common import MANIFEST_KEY
+from alasio.ext.path.cleanup import CleanupByPreserved
 
 
 class SkipRetire(Exception):
@@ -72,8 +73,8 @@ class DeletePlan(msgspec.Struct):
     What one retire round would remove, and the collections it would leave empty.
 
     Attributes:
-        keys (List[str]): Keys to delete, sorted
-        folders (List[str]): Collections that hold none of the kept keys, deepest
+        keys (List[str]): Keys to delete, depth first (the order of the plan)
+        folders (List[str]): Collections that hold none of the kept keys, depth
             first; empty for a store without collections
         size (int): Bytes the deleted keys hold
         within_grace (bool): Whether the contract of the mirror is younger than
@@ -150,16 +151,18 @@ def build_delete_plan(
     if within_grace:
         return plan
 
-    plan.keys = sorted(
-        relative for relative in listing.objects if relative not in keep)
+    # the tree the mirror holds and the entries it preserves: a preserved file
+    # keeps its folder and every parent folder alive, every other file and
+    # collection is a removal candidate, depth first (a branch as one unit)
+    cleaner = CleanupByPreserved()
+    cleaner.register_file(listing.objects)
+    cleaner.register_folder(listing.folders)
+    cleaner.register_preserved(keep)
+    entries = cleaner.get_cleanup_entries()
+
+    plan.keys = [path for path, is_dir in entries if not is_dir]
     plan.size = sum(listing.objects[relative].size for relative in plan.keys)
 
     if capabilities_dirs:
-        # a collection that holds a kept file is not a candidate, and a
-        # collection that holds a key which survives this round is not either
-        kept = {folder for relative in keep for folder in ancestor_folders(relative)}
-        candidates = {
-            folder for relative in plan.keys for folder in ancestor_folders(relative)
-        } - kept
-        plan.folders = sorted(candidates, key=lambda folder: (-folder.count('/'), folder))
+        plan.folders = [path for path, is_dir in entries if is_dir]
     return plan

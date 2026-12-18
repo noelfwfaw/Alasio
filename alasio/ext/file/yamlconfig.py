@@ -403,6 +403,37 @@ def insert_comments(text, help_map):
     return commented
 
 
+def parse_yaml_config(source, model):
+    """
+    Parse yaml bytes into a msgspec model, falling back to defaults on errors.
+
+    No file is read or written and no error is logged here: the caller decides
+    what to do with the returned errors, e.g. a file config writes the defaults
+    back while a config read from git only reports them.
+
+    Args:
+        source (bytes): Raw yaml content
+        model (type): Subclass of msgspec.Struct, default constructible
+
+    Returns:
+        tuple: (data, errors), data is a model instance and errors is a list of
+            ErrorInfo or Exception
+    """
+    try:
+        content = yaml_loads(source)
+    except yaml.YAMLError as e:
+        # Invalid yaml, use defaults
+        return model(), [e]
+    if content is None:
+        # Empty content or only comments, use defaults
+        content = {}
+    data, errors = load_msgpack_with_default(msgpack_encode(content), model)
+    if data is NODEFAULT:
+        # Shouldn't happen, model is checked default constructible
+        data = model()
+    return data, errors
+
+
 class YamlConfig(Generic[T_model]):
     """
     Yaml config reader/writer with msgspec validation and comment preservation.
@@ -422,6 +453,8 @@ class YamlConfig(Generic[T_model]):
             read or validate, empty before the data is read and if none.
             Exceptions are read failures such as FileNotFoundError,
             UnicodeDecodeError and yaml.YAMLError
+        source (bytes | str | None): Raw yaml content the config was built
+            from, None for a config read from a file, see from_source
 
     Args:
         file (str): YAML file path
@@ -433,6 +466,12 @@ class YamlConfig(Generic[T_model]):
         self.file = file
         self.model: Type[T_model] = model
         self.errors: "List[Union[ErrorInfo, Exception]]" = []
+        # True for a config built from raw bytes, e.g. a blob read from git:
+        # it has no file to write back, _write() refuses
+        self.read_only = False
+        # the raw content a config built from source was read from, None for
+        # a config read from a file
+        self.source = None
         # Model must be a msgspec struct
         if not isinstance(model, type) or not issubclass(model, Struct):
             raise TypeError(f'Model must be a subclass of msgspec.Struct, got {model!r}')
@@ -444,6 +483,37 @@ class YamlConfig(Generic[T_model]):
                 f'Model {model.__name__} must be default constructible, '
                 f'all fields need default values: {e}'
             ) from e
+
+    @classmethod
+    def from_source(cls, source, model, name='<config>'):
+        """
+        Build a config from raw yaml bytes instead of a file.
+
+        The content is parsed once and cached as data; no file is read or
+        written and the returned config refuses write(). Errors fall back to
+        the model defaults, the same as a file read, and are logged the way
+        the class logs them.
+
+        Args:
+            source (bytes): Raw yaml content
+            model (type): Subclass of msgspec.Struct to validate the content
+            name (str): Name of the source in messages. Defaults to '<config>'
+
+        Returns:
+            YamlConfig: Config of the source, its file is the name
+        """
+        config = cls.__new__(cls)
+        config.file = name
+        config.model = model
+        config.errors = []
+        config.read_only = True
+        config.source = source
+        data, errors = parse_yaml_config(source, model)
+        config.errors = errors
+        if errors:
+            config._log_errors(errors)
+        cached_property.set(config, 'data', data)
+        return config
 
     @cached_property
     def data(self) -> T_model:
@@ -469,24 +539,10 @@ class YamlConfig(Generic[T_model]):
             self._log_errors(self.errors)
             data = self.model()
         else:
-            try:
-                content = yaml_loads(text)
-            except yaml.YAMLError as e:
-                # Invalid yaml, use defaults
-                self.errors = [e]
-                self._log_errors(self.errors)
-                data = self.model()
-            else:
-                if content is None:
-                    # Empty content or only comments, use defaults
-                    content = {}
-                data, errors = load_msgpack_with_default(msgpack_encode(content), self.model)
-                if data is NODEFAULT:
-                    # Shouldn't happen, model is checked default constructible in __init__
-                    data = self.model()
-                self.errors = errors
-                if errors:
-                    self._log_errors(errors)
+            data, errors = parse_yaml_config(text, self.model)
+            self.errors = errors
+            if errors:
+                self._log_errors(errors)
 
         if self.errors:
             # Auto fix: write the file back with the read data (the model
@@ -571,6 +627,81 @@ class YamlConfig(Generic[T_model]):
         self.errors = []
         return True
 
+    def _format_data(self, data):
+        """
+        Format data into the yaml text written by the config file, comments
+        are inserted above the line of each key from the help annotations of
+        the model
+
+        Args:
+            data (T_model): Data to format
+
+        Returns:
+            str: Yaml text of the file
+        """
+        # yaml_dumps from yamlfile returns utf-8 bytes, decode into str
+        text = yaml_dumps(msgspec.to_builtins(data)).decode('utf-8')
+        # the help map describes the model, so the cost of it follows the model
+        # and not the size of the file, a list documents its element type once
+        return insert_comments(text, build_help_map(self.model))
+
+    def formatted_text(self):
+        """
+        Format the data of the config into the yaml text the model writes
+
+        The text carries every field of the model with its value and the help
+        comments above the fields, the same text write() writes. A config
+        built from source has no file, so this is the text its source is
+        compared with, e.g. to tell whether a committed config file is the
+        formatted output of the current model.
+
+        Returns:
+            str: Yaml text of the config data
+        """
+        return self._format_data(self.data)
+
+    def need_write(self, template=False):
+        """
+        Check whether write() would change the file
+
+        The data is formatted the same way write() does and compared with the
+        current content of the file. Unlike write() this never writes the file:
+        a missing or unreadable file only reports that it needs a write. The
+        config is read without the auto-fix write of the data property, so a
+        file that does not match its data stays untouched for the caller to
+        fix.
+
+        Args:
+            template (bool): True to check the default model without reading
+                the file, the same as write(template=True). Defaults to False
+
+        Returns:
+            bool: True if write() would write the file, False if the file
+                already holds the formatted text
+
+        Raises:
+            RuntimeError: If the config is read-only, built from raw bytes
+        """
+        if self.read_only:
+            raise RuntimeError(f'Cannot write read-only config "{self.file}"')
+        if template:
+            data = self.model()
+        elif cached_property.has(self, 'data'):
+            data = cached_property.get(self, 'data')
+        else:
+            # read the file without the auto-fix write of the data property
+            try:
+                source = atomic_read_bytes(self.file)
+            except (FileNotFoundError, UnicodeDecodeError):
+                data = self.model()
+            else:
+                data, _ = parse_yaml_config(source, self.model)
+        try:
+            old = atomic_read_text(self.file)
+        except (FileNotFoundError, UnicodeDecodeError):
+            old = None
+        return self._format_data(data) != old
+
     def write(self, template=False, skip_same=True):
         """
         Write the yaml file, comments are inserted above the line of each key
@@ -625,11 +756,9 @@ class YamlConfig(Generic[T_model]):
         Returns:
             bool: if write
         """
-        # yaml_dumps from yamlfile returns utf-8 bytes, decode into str
-        text = yaml_dumps(msgspec.to_builtins(data)).decode('utf-8')
-        # the help map describes the model, so the cost of it follows the model
-        # and not the size of the file, a list documents its element type once
-        text = insert_comments(text, build_help_map(self.model))
+        if self.read_only:
+            raise RuntimeError(f'Cannot write read-only config "{self.file}"')
+        text = self._format_data(data)
         if skip_same:
             try:
                 old = atomic_read_text(self.file)

@@ -25,7 +25,7 @@ Usage:
 
     config = GitOverCdnConfig('LmeSzinc_AzurLaneAutoScript_master.yaml')
     config.data.Repo.Remote
-    config.data.Publish['cos-main'].GraceSeconds
+    config.data.Publish['tencent-cos'].GraceSeconds
 """
 
 from typing import Dict
@@ -35,7 +35,8 @@ from typing_extensions import Annotated
 
 from alasio.deploy_dev.pack_server.gate import check_run_dir
 from alasio.deploy_dev.pack_server.model import (
-    CONFIG_FOLDER, ConfigError, ConfigTypeField, LookbackConfig, RemoteConfig, RepoConfig, check_config_type
+    CONFIG_FOLDER, ConfigError, ConfigTypeField, LookbackConfig, RemoteConfig, RepoConfig, check_config_type,
+    check_config_type_source
 )
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import YamlConfig
@@ -43,18 +44,23 @@ from alasio.ext.path.validate import validate_filename, validate_resolve_filepat
 from alasio.logger import logger
 
 
-class GitOverCdnModel(Struct):
+class GitOverCdnModel(Struct, forbid_unknown_fields=True):
     """
     Config of one repo of the git-over-cdn server.
 
     The fields are the ones of PackRepoModel that matter here: the repo, the
     lookback window, and the remotes. The remotes are the same RemoteConfig
     union, so Driver / Bucket / Region / Prefix / GraceSeconds / Concurrency /
-    TimeoutSeconds mean what they mean on the pack server, and the credentials
-    are read from the environment, never written here.
+    TimeoutSeconds / ReadbackConcurrency / ReadbackTimeoutSeconds mean what they mean
+    on the pack server, and the credentials are read from the environment,
+    never written here.
 
     An empty Publish map publishes nowhere: the run only generates the local
     workspace, and another machine publishes it, the same as --no-publish.
+
+    Every section refuses a key it does not declare: a typo of a key is an
+    error in `errors` instead of a silent fallback to the default, so a run
+    refuses the file rather than generating on a value nobody wrote.
     """
     Type: ConfigTypeField = 'git'
     Repo: RepoConfig = field(default_factory=RepoConfig)
@@ -67,7 +73,7 @@ class GitOverCdnModel(Struct):
         "Credentials are read from the environment, never written here",
         "Example:",
         "  Publish:",
-        "    cos-main:",
+        "    tencent-cos:",
         "      Driver: 'cos'",
         "      Bucket: 'alasio-1250000000'",
         "      Region: 'ap-guangzhou'",
@@ -126,15 +132,16 @@ class GitOverCdnConfig(YamlConfig):
     Author, Repo, Remote and Branch must not be empty: every user of the config
     needs them, so the check lives here and the users do not check them again.
     A config with an empty one raises ConfigError, the created or repaired file
-    stays on the disk for the operator to fill. A key of an earlier version of
-    the config that the model no longer declares, e.g. Output, is ignored by
-    msgspec and does not make the whole file invalid.
+    stays on the disk for the operator to fill. A key the model does not
+    declare, e.g. a typo or a group of an earlier version like Output, is
+    recorded in ``errors`` like any other value the model refuses, and
+    require_valid() refuses the file.
 
     Usage:
         config = GitOverCdnConfig('LmeSzinc_AzurLaneAutoScript_master.yaml')
         config.data.Repo.Remote
         config.data.Lookback.MaxCommitDay
-        config.data.Publish['cos-main']
+        config.data.Publish['tencent-cos']
     """
 
     # folder of the config files, relative to the run directory
@@ -170,6 +177,27 @@ class GitOverCdnConfig(YamlConfig):
         # and the values the two models do not share
         check_config_type(self.file, self.TYPE)
         self._check_repo()
+
+    @classmethod
+    def from_source(cls, source, source_name='<config>'):
+        """
+        Read a git-over-cdn config from raw yaml bytes, without touching a file.
+
+        Args:
+            source (bytes): Raw yaml content
+            source_name (str): Name of the config in messages, e.g. the path in
+                the repository. Defaults to '<config>'
+
+        Returns:
+            GitOverCdnConfig: The reader of the config
+
+        Raises:
+            ConfigError: If the Type, Author, Repo, Remote or Branch is not usable
+        """
+        check_config_type_source(source, cls.TYPE, source_name)
+        config = super().from_source(source, GitOverCdnModel, source_name)
+        config._check_repo()
+        return config
 
     @classmethod
     def write_template(cls):

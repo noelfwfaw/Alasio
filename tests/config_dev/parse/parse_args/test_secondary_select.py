@@ -184,3 +184,65 @@ option_dict:
   group: [disabled, true]
 """)
         assert arg.option_dict == {'group': ['disabled', True]}
+
+
+class TestSecondarySelectWidth:
+    """Widths are multiples of one input box, defaulting to group 0.65, option 1."""
+
+    def test_default_width(self):
+        arg = parse_arg("""\
+dt: secondary-select
+value: 1-1
+option_dict:
+  chapter1: [1-1, 1-2]
+""")
+        assert arg.width == {'group': 0.65, 'option': 1}
+        assert arg.to_dict()['width'] == {'group': 0.65, 'option': 1}
+
+    @pytest.mark.parametrize('width, expected', [
+        ({'group': 0.65, 'option': 1}, {'group': 0.65, 'option': 1}),
+        ({'group': 1, 'option': 2}, {'group': 1, 'option': 2}),
+        ({'group': 1.5}, {'group': 1.5, 'option': 1}),
+        ({'option': 2.5}, {'group': 0.65, 'option': 2.5}),
+        ({'group': 0, 'option': 5}, {'group': 0, 'option': 5}),
+    ], ids=['default', 'int', 'group-only', 'option-only', 'min-max'])
+    def test_width_dict(self, width, expected):
+        lines = '\n'.join(f'  {key}: {value}' for key, value in width.items())
+        arg = parse_arg(f"""\
+dt: secondary-select
+value: 1-1
+option_dict:
+  chapter1: [1-1, 1-2]
+width:
+{lines}
+""")
+        assert arg.width == expected
+
+    @pytest.mark.parametrize('width', [0, 1, 0.5, 1.5, 2.0, 5])
+    def test_width_scalar(self, width):
+        arg = parse_arg(f"""\
+dt: secondary-select
+value: 1-1
+option_dict:
+  chapter1: [1-1, 1-2]
+width: {width}
+""")
+        assert arg.width == width
+
+    @pytest.mark.parametrize('width, message', [
+        ('-1', '"width" is invalid, Expected `int` >= 0'),
+        ('6', '"width" is invalid, Expected `int` <= 5'),
+        ('"wide"', '"width" is invalid, Expected `int | float | object`, got `str`'),
+        ('true', '"width" is invalid, Expected `int | float | object`, got `bool`'),
+        ('[1, 2]', '"width" is invalid, Expected `int | float | object`, got `array`'),
+    ], ids=['int-low', 'int-high', 'str', 'bool', 'list'])
+    def test_invalid_width_is_reported_through_the_pipeline(self, width, message):
+        with pytest.raises(DefinitionError) as e:
+            parse_arg(f"""\
+dt: secondary-select
+value: 1-1
+option_dict:
+  chapter1: [1-1, 1-2]
+width: {width}
+""")
+        assert e.value.msg == message

@@ -4,7 +4,7 @@ The concurrency of the flow, and the promise that local IO stays off the loop.
 Two properties are checked here that no other test states:
 
 - an upload and a cleanup run several transfers at once, and never more than the
-  cap of the tool (common.MAX_CONCURRENCY, 8). A mirror round trip is dominated
+  cap of the tool (common.MAX_CONCURRENCY, 16). A mirror round trip is dominated
   by the latency of the request, so one at a time would waste it; more than the
   cap only moves the queue into the connection pool;
 - the local reads of a generation (stat, MD5, the walk of the workspace) run in
@@ -17,6 +17,7 @@ import threading
 
 import pytest
 import trio
+import trio.testing
 
 from alasio.deploy_dev.pack_server.publish.channel import STATUS_OK, ChannelUpload
 from alasio.deploy_dev.pack_server.publish.common import MANIFEST_KEY, MAX_CONCURRENCY
@@ -96,11 +97,11 @@ class TestUploadConcurrency:
 
     @pytest.mark.trio
     async def test_uploads_run_in_parallel_up_to_the_cap(self, workspace, credentials_env):
-        """Twenty files reach the mirror, never more than eight at once."""
+        """Twenty files reach the mirror, never more than sixteen at once."""
         workspace.write('aaaaaaaa', many_files())
-        remote = make_remote()
+        remote = make_remote(Concurrency=MAX_CONCURRENCY)
         store = make_store(remote, CHANNEL, credentials_env)
-        stats = count_in_flight(store, 'put')
+        stats = count_in_flight(store.api, '_put_attempt')
         upload = ChannelUpload(
             LocalGeneration(workspace.workspace, workspace.latest, MAX_CONCURRENCY), store,
             remote_name='cos-main', concurrency=MAX_CONCURRENCY)
@@ -112,6 +113,60 @@ class TestUploadConcurrency:
         assert stats['calls'] == FILE_COUNT + 2, stats  # files, barrier, manifest
         assert stats['peak'] == MAX_CONCURRENCY, stats
         assert len(credentials_env.objects) == FILE_COUNT + 2, stats  # and the barrier
+
+    @pytest.mark.trio
+    async def test_put_lines_follow_the_writes_in_flight(
+            self, workspace, credentials_env, monkeypatch):
+        """A queued PUT prints its line only once the upload request starts.
+
+        Every file is printed once, but the lines are paced by the requests in
+        flight: the line is written by the store right before the PUT is sent,
+        so a put held before it enters the store prints nothing.
+        """
+        store = make_store(make_remote(), CHANNEL, credentials_env)
+        upload = ChannelUpload(
+            LocalGeneration(workspace.workspace, workspace.latest, 2), store,
+            remote_name='cos-main', concurrency=2)
+        original_put = store.put
+        started = []
+        both_started = trio.Event()
+        release = trio.Event()
+
+        async def gated_put(relative, *args, **kwargs):
+            started.append(relative)
+            if len(started) == 2:
+                both_started.set()
+            await release.wait()
+            return await original_put(relative, *args, **kwargs)
+
+        monkeypatch.setattr(store, 'put', gated_put)
+        results = []
+        try:
+            with logger.mock_capture_writer() as capture:
+                with trio.fail_after(5):
+                    async with trio.open_nursery() as nursery:
+                        async def run():
+                            results.append(await upload.run())
+
+                        nursery.start_soon(run)
+                        await both_started.wait()
+                        await trio.testing.wait_all_tasks_blocked()
+                        lines = [
+                            line for line in capture.concat().splitlines()
+                            if '|   PUT ' in line]
+                        assert lines == [], capture.concat()
+                        release.set()
+        finally:
+            await store.aclose()
+        assert results[0].status == STATUS_OK
+        assert results[0].uploaded == 5
+        lines = [
+            line for line in capture.concat().splitlines()
+            if '|   PUT ' in line]
+        assert len(lines) == 5, capture.concat()
+        entries = [
+            int(number) for number in re.findall(r'\bPUT\s+(\d+)/5\b', capture.concat())]
+        assert entries == [1, 2, 3, 4, 5]
 
     @pytest.mark.trio
     async def test_the_cap_is_clamped(self, workspace, credentials_env):
@@ -148,7 +203,7 @@ class TestUploadConcurrency:
         original_list = store.list
         original_read = local._read
 
-        async def list_objects():
+        async def list_objects(on_progress=None):
             # the record is read and checked before the remote is asked anything
             assert 'record' in local.__dict__
             listing_started.set()
@@ -195,20 +250,78 @@ class TestRetireConcurrency:
             await store.aclose()
         assert result.status == STATUS_OK
         entries = [int(m.group(1)) for m in re.finditer(
-            r'(?:SAME|PUT) (\d+)/', capture.concat())]
+            r'(?:SAME|PUT)\s+(\d+)/', capture.concat())]
         assert entries == list(range(1, len(entries) + 1))
         assert len(entries) == result.uploaded + result.skipped
 
     @pytest.mark.trio
-    async def test_deletes_run_in_parallel_up_to_the_cap(self, workspace, credentials_env):
-        """Twenty leftovers are removed, never more than eight at once."""
+    async def test_delete_lines_follow_the_deletes_in_flight(
+            self, workspace, credentials_env, monkeypatch):
+        """A queued DELETE prints its line only once the delete request starts."""
         await fill(workspace, credentials_env)
         for index in range(FILE_COUNT):
-            credentials_env.store(
+            credentials_env.store_object(
                 f'{PREFIX}old/w%02d.pack' % index, b'old', 'application/octet-stream', None)
         age_objects(credentials_env, GRACE + 1)
         store = make_store(make_remote(), CHANNEL, credentials_env)
-        stats = count_in_flight(store, 'delete')
+        upload = ChannelUpload(
+            LocalGeneration(workspace.workspace, workspace.latest, 2), store,
+            remote_name='cos-main', concurrency=2)
+        original_delete = store.delete
+        started = []
+        both_started = trio.Event()
+        release = trio.Event()
+
+        async def gated_delete(relative, *args, **kwargs):
+            started.append(relative)
+            if len(started) == 2:
+                both_started.set()
+            await release.wait()
+            return await original_delete(relative, *args, **kwargs)
+
+        monkeypatch.setattr(store, 'delete', gated_delete)
+        results = []
+        first_number = len(workspace.files) + 3
+        try:
+            with logger.mock_capture_writer() as capture:
+                with trio.fail_after(5):
+                    async with trio.open_nursery() as nursery:
+                        async def run():
+                            results.append(await upload.run())
+
+                        nursery.start_soon(run)
+                        await both_started.wait()
+                        await trio.testing.wait_all_tasks_blocked()
+                        lines = [
+                            line for line in capture.concat().splitlines()
+                            if '|   DEL ' in line]
+                        assert lines == [], capture.concat()
+                        release.set()
+        finally:
+            await store.aclose()
+        assert results[0].status == STATUS_OK
+        assert results[0].deleted == FILE_COUNT
+        lines = [
+            line for line in capture.concat().splitlines()
+            if '|   DEL ' in line]
+        assert len(lines) == FILE_COUNT, capture.concat()
+        entries = [
+            int(number) for number in re.findall(r'\bDEL\s+(\d+)/', capture.concat())]
+        assert entries == list(range(first_number, first_number + FILE_COUNT))
+
+    @pytest.mark.trio
+    async def test_deletes_run_in_parallel_up_to_the_cap(self, workspace, credentials_env):
+        """Twenty leftovers are removed, never more than sixteen at once."""
+        await fill(workspace, credentials_env)
+        for index in range(FILE_COUNT):
+            credentials_env.store_object(
+                f'{PREFIX}old/w%02d.pack' % index, b'old', 'application/octet-stream', None)
+        age_objects(credentials_env, GRACE + 1)
+        remote = make_remote(Concurrency=MAX_CONCURRENCY)
+        store = make_store(remote, CHANNEL, credentials_env)
+        # the single-shot client request runs inside the API limiter, so the
+        # wrapper sees the requests that were actually allowed to start
+        stats = count_in_flight(store.api._client, 'request_once')
         upload = ChannelUpload(
             LocalGeneration(workspace.workspace, workspace.latest, MAX_CONCURRENCY), store,
             remote_name='cos-main', concurrency=MAX_CONCURRENCY)

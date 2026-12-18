@@ -8,9 +8,9 @@ report, so a long run reads as progress instead of a silence that ends in a
 summary, and the plan of a step reads as the list of the files it would touch.
 
 The line is one format for both servers and both halves of a run. The reference
-is the publication, `PUT 3/12  1.18MB wheel/x.whl`; a generation that keeps an
-artifact writes the same line with `SAME`, and the plan of a step writes the
-same line with `BUILD`, `WRITE` or `DELETE`.
+is the publication, `PUT     3/12      1.18MB wheel/x.whl`; a generation that keeps
+an artifact writes the same line with `SAME`, and the plan of a step writes the
+same line with `BUILD`, `WRITE` or `DEL`.
 
 Usage:
     from alasio.deploy_dev.pack_server.progress import key_of, step
@@ -22,9 +22,17 @@ from alasio.base.pretty import pretty_size
 from alasio.ext.path.calc import subpath_to, to_posix
 from alasio.logger import logger
 
-# the width of the size column of a progress line: '1023.99MB' is the widest
+# the width of the action column: shorter verbs are padded to keep the
+# columns aligned, a longer verb is left as it is
+ACTION_COLUMN = 4
+
+# the width of the index/total column: '1234/1234' is the widest
+NUMBER_COLUMN = 4
+INDEX_COLUMN = NUMBER_COLUMN * 2 + 1
+
+# the width of the size column of a progress line: '1000.00KB' is the widest
 # a pack reaches, and a shorter size is padded to keep the keys aligned
-SIZE_COLUMN = 8
+SIZE_COLUMN = 9
 
 
 def key_of(workspace, file):
@@ -59,7 +67,8 @@ def step(action, relative, size=None, note='', number=None, total=None):
     a size of a different length.
 
     Args:
-        action (str): 'SAME', 'PUT', 'BUILD', 'WRITE' or 'DELETE'
+        action (str): 'SAME', 'PUT', 'WOULD PUT', 'VARI', 'LIST', 'GET', 'BUILD',
+            'WRITE', 'DEL', 'WOULD DEL', 'RMDIR' or 'WOULD RMDIR'
         relative (str): Key of the entry, relative to the workspace
         size (int): Size of the file in bytes, None for an entry whose size is
             not known before it is written, e.g. a pack that is about to be
@@ -70,11 +79,19 @@ def step(action, relative, size=None, note='', number=None, total=None):
             the count, e.g. a HEAD of the barrier before the total is known.
             Defaults to None
         total (int): Number of the entries the run announced, read when number
-            is given. Defaults to None
+            is given. None when the caller knows the position of a request but
+            not the total count of the sequence: the line then prints the
+            number alone. Defaults to None
     """
-    head = action if number is None else f'{action} {number}/{total}'
+    action_column = f'{action:<{ACTION_COLUMN}}'
+    if number is None:
+        index_column = ' ' * INDEX_COLUMN
+    elif total is None:
+        index_column = f'{number:>{NUMBER_COLUMN}}'.ljust(INDEX_COLUMN)
+    else:
+        index_column = f'{number:>{NUMBER_COLUMN}}/{total:<{NUMBER_COLUMN}}'
     # a line without a size keeps the column, or its key would start left of
     # the keys above and below it
     column = pretty_size(size).rjust(SIZE_COLUMN) if size is not None else ' ' * SIZE_COLUMN
     suffix = f'  {note}' if note else ''
-    logger.info(f'  {head} {column} {relative}{suffix}')
+    logger.info(f'  {action_column} {index_column} {column} {relative}{suffix}')

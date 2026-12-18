@@ -329,8 +329,20 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             dict_group = self._dict_group
             for group, group_ref in self.mod.iter_task_groups(self.task):
                 key = (group_ref.task, group)
-                if key in dict_group:
+                obj = dict_group.get(key, None)
+                if obj is not None:
+                    # Groups pre-cached by cross_get() or get_task_schedule() still need a proxy
+                    existing = self.__dict__.get(group, None)
+                    if (
+                        type(existing) is GroupProxy
+                        and existing._obj is obj
+                        and existing._task == group_ref.task
+                        and existing._group == group
+                    ):
+                        continue
+                    setattr(self, group, GroupProxy(_obj=obj, _config=self, _task=group_ref.task, _group=group))
                     continue
+
                 model = self.mod.get_group_model(file=group_ref.file, cls=group_ref.cls)
                 if model is None:
                     # DataInconsistent error, ignore to reduce runtime crash
@@ -347,8 +359,8 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
                 dict_group[key] = obj
 
                 # create proxy on groups, so we can catch arg set
-                obj = GroupProxy(_obj=obj, _config=self, _task=group_ref.task, _group=group)
-                setattr(self, group, obj)
+                proxy = GroupProxy(_obj=obj, _config=self, _task=group_ref.task, _group=group)
+                setattr(self, group, proxy)
 
             # Apply config overrides
             for key, value in self._override_const.items():
@@ -389,6 +401,39 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             # pass copies a complete table, see WorkerSweep.request()
             self._sweep.request(self._dict_row)
 
+    def _resolve_group_ref(self, task, group):
+        """
+        Resolve the group reference of a task, including the global_bind fallback
+
+        Args:
+            task (str):
+            group (str):
+
+        Returns:
+            ModelGroupRef | NODEFAULT:
+        """
+        index = self.mod.task_index_data()
+        task_ref = index.get(task, None)
+        if task_ref is None:
+            logger.warning(f'cross_get failed, no such task: "{task}"')
+            return NODEFAULT
+        invalid = self.mod.invalid_scheduler_refs
+        group_ref = task_ref.group.get(group, None)
+        if group_ref is not None:
+            if invalid and (task, group) in invalid:
+                return NODEFAULT
+        else:
+            # check global_bind
+            global_bind = index.get('_global_bind', None)
+            if global_bind is not None:
+                group_ref = global_bind.group.get(group, None)
+                if group_ref is not None and invalid and ('_global_bind', group) in invalid:
+                    return NODEFAULT
+        if group_ref is None:
+            logger.warning(f'cross_get failed, no such group: "{task}.{group}"')
+            return NODEFAULT
+        return group_ref
+
     def _cross_get_group(self, task, group):
         """
         Get config group from other task
@@ -401,27 +446,26 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             Struct | NODEFAULT:
         """
         with self._lock:
-            key = (task, group)
+            # Resolve the group reference first: global_bind and cross-task refs
+            # read and write the row of the task that owns the group.
+            group_ref = self._resolve_group_ref(task, group)
+            if group_ref is NODEFAULT:
+                return NODEFAULT
+
+            if task != group_ref.task:
+                # A row under the requesting task is a leftover of the old
+                # cross_set key bug; the owner row is authoritative.
+                stale = self._dict_row.get((task, group), None)
+                if stale is not None and stale != self._dict_row.get((group_ref.task, group), b'\x80'):
+                    logger.warning(
+                        f'DataInconsistent: group "{task}.{group}" refers to "{group_ref.task}.{group}", '
+                        f'using the owner row and ignoring stale row "{task}.{group}"'
+                    )
+
+            key = (group_ref.task, group)
             obj = self._dict_group.get(key, None)
             if obj is not None:
                 return obj
-            # build group obj
-            index = self.mod.task_index_data()
-            task_ref = index.get(task, None)
-            if task_ref is None:
-                logger.warning(f'cross_get failed, no such task: "{task}"')
-                return NODEFAULT
-            group_ref = task_ref.group.get(group, None)
-            if group_ref is None:
-                # check global_bind
-                global_bind = index.get('_global_bind', None)
-                if global_bind is not None:
-                    group_ref = global_bind.group.get(group, None)
-                    if group_ref is None:
-                        logger.warning(f'cross_get failed, no such group: "{task}.{group}"')
-                        return NODEFAULT
-                logger.warning(f'cross_get failed, no such group: "{task}.{group}"')
-                return NODEFAULT
 
             model = self.mod.get_group_model(file=group_ref.file, cls=group_ref.cls)
             if model is None:
@@ -534,6 +578,10 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
             arg (str):
             value:
         """
+        group_ref = self._resolve_group_ref(task, group)
+        if group_ref is NODEFAULT:
+            logger.warning(f'cross_set failed, no such group: "{task}.{group}"')
+            return
         obj = self._cross_get_group(task, group)
         if obj is NODEFAULT:
             logger.warning(f'cross_set failed, no such group: "{task}.{group}"')
@@ -555,7 +603,8 @@ class AlasioConfigBaseAccess(AlasioConfigGenerated):
         except TypeError:
             logger.warning(f'cross_set failed, group "{task}.{group}" does not have arg: "{arg}"')
             return
-        return self.register_modify(task, group, arg, value)
+        # Save under the task that owns the group row
+        return self.register_modify(group_ref.task, group, arg, value)
 
     def _getattr(self, item):
         """

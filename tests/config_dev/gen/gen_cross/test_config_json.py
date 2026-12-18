@@ -101,6 +101,53 @@ Task:
   }
 }"""
 
+    def test_secondary_select_width_payload(self, fs):
+        """A secondary-select carries its column widths to the frontend."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Server:
+      dt: secondary-select
+      value: cn-1
+      option_dict:
+        cn: [cn-0, cn-1]
+      width:
+        group: 1
+        option: 2
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Server": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Server",
+        "dt": "secondary-select",
+        "value": "cn-1",
+        "option_dict": {
+          "cn": ["cn-0", "cn-1"]
+        },
+        "width": {
+          "group": 1,
+          "option": 2
+        }
+      }
+    }
+  }
+}"""
+
     def test_input_line_gets_the_vert_layout(self, fs):
         """dt=input-line takes the whole width, the payload carries its vert layout."""
         gen = make_cross(fs, {
@@ -137,6 +184,87 @@ Task:
   }
 }"""
 
+    def test_secondary_select_default_width_payload(self, fs):
+        """An unset width defaults to group 0.65 and option 1."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Server:
+      dt: secondary-select
+      value: cn-1
+      option_dict:
+        cn: [cn-0, cn-1]
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Server": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Server",
+        "dt": "secondary-select",
+        "value": "cn-1",
+        "option_dict": {
+          "cn": ["cn-0", "cn-1"]
+        },
+        "width": {
+          "group": 0.65,
+          "option": 1
+        }
+      }
+    }
+  }
+}"""
+
+    def test_width_of_other_datatypes_is_passed_through(self, fs):
+        """An unvalidated width of another datatype reaches the frontend as is."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Text:
+      dt: input
+      value: some text
+      width: wide
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Text": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Text",
+        "dt": "input",
+        "value": "some text",
+        "width": "wide"
+      }
+    }
+  }
+}"""
+
     def test_filter_order_secondary_payload(self, fs):
         """A two level filter-order keeps its secondary options in the payload."""
         gen = make_cross(fs, {
@@ -144,7 +272,7 @@ Task:
 Group:
   args:
     Order:
-      dt: filter-order-item
+      dt: filter-order-select
       value: PlateT4-gun > Chip
       option: [PlateT4, BookT3, Chip]
       option_dict:
@@ -169,7 +297,7 @@ Task:
         "task": "Task",
         "group": "Group",
         "arg": "Order",
-        "dt": "filter-order-item",
+        "dt": "filter-order-select",
         "value": ["PlateT4-gun", "Chip"],
         "option": ["PlateT4", "BookT3", "Chip"],
         "option_dict": {
@@ -403,6 +531,59 @@ OilTask:
         "value": 0,
         "ge": 0,
         "le": 100
+      }
+    }
+  }
+}"""
+
+    def test_dashboard_group_alias_uses_model_group(self, fs):
+        """A dashboard group displayed under an alias records its model for i18n."""
+        gen = make_cross(fs, {
+            'main': """\
+DashboardBase:
+  args:
+    Time: 2020-01-01 00:00:00
+DashboardAmount:
+  parent: DashboardBase
+  args:
+    Value: 0
+EmotionRecord:
+  parent: DashboardAmount
+""",
+            'gems': """\
+GemsCampaign:
+""",
+        }, {
+            'gems': """\
+GemsFarming:
+  groups:
+    Emotion1: EmotionRecord
+""",
+        })
+        assert nav_config_json(gen, 'gems') == """\
+{
+  "card-GemsFarming-Emotion1": {
+    "_info": {"group": "EmotionRecord", "arg": "_info", "card": "card-GemsFarming-Emotion1"},
+    "Emotion1": {
+      "_info": {"group": "EmotionRecord", "arg": "_info", "dashboard": "Amount"},
+      "Time": {
+        "task": "GemsFarming",
+        "group": "Emotion1",
+        "arg": "Time",
+        "cls": "EmotionRecord",
+        "i18ngroup": "DashboardBase",
+        "dt": "datetime",
+        "value": "2020-01-01T00:00:00Z"
+      },
+      "Value": {
+        "task": "GemsFarming",
+        "group": "Emotion1",
+        "arg": "Value",
+        "cls": "EmotionRecord",
+        "i18ngroup": "DashboardAmount",
+        "dt": "input-int",
+        "value": 0,
+        "ge": 0
       }
     }
   }

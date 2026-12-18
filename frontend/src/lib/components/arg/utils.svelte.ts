@@ -81,6 +81,13 @@ export type ArgData = {
    *    help is ignored, input follows name instead of right aligned
    */
   layout?: "hori" | "vert" | "vert-rev" | "desc";
+  /**
+   * Width of the frontend input, relative to one input box width (1 = one
+   * input box). Only dt="secondary-select" validates and reads it as the two
+   * popup columns: `{ group: 0.65, option: 1 }` by default, or a single number
+   * for the option column. Other datatypes pass it through untouched.
+   */
+  width?: any;
 
   option?: any[];
   /**
@@ -89,17 +96,20 @@ export type ArgData = {
    * The group is only a navigation aid of the frontend, the value stores the
    * option only
    *
-   * Secondary options of an item if arg is `dt=filter-order-item` or
+   * Secondary options of an item if arg is `dt=filter-order-select` or
    * `dt=filter-order-pair`, might be
    * `{PlateT4: [gun, general], BookT3: [red, blue]}`. An item of the value then
    * carries one of its own secondary options as `item-option` (`PlateT4-gun`),
    * an item without an entry here is stored as itself (`Chip`)
+   *
+   * Groups and their options if arg is `dt=filter-order-group`: the option is
+   * the value itself (`red`), and options are unique across groups.
    */
   option_dict?: Record<string, any[]>;
   /**
-   * Built-in commands of a `dt=filter-order-pair` value: entries that carry no
-   * item at all and turn into a concrete behaviour at runtime, like the
-   * `shortest` of a commission filter
+   * Built-in commands of a `dt=filter-order-pair` or `dt=filter-order-group`
+   * value: entries that carry no item at all and turn into a concrete behaviour
+   * at runtime, like the `shortest` of a commission filter
    */
   option_command?: any[];
   /**

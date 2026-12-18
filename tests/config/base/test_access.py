@@ -1,5 +1,6 @@
 import datetime as d
 import threading
+from typing import TYPE_CHECKING
 
 import pytest
 from msgspec.msgpack import encode as msgpack_encode
@@ -7,11 +8,19 @@ from msgspec.msgpack import encode as msgpack_encode
 from alasio.config.alasio.group_proxy import GroupProxy
 from alasio.config.base import AlasioConfigBase, config_access
 from alasio.config.const import DataInconsistent
-from alasio.config.entry.model import ConfigSetEvent
+from alasio.config.entry.model import ConfigSetEvent, ModelConfigRef, ModelGroupRef, ModelTaskRef
 from alasio.config.sweep.core import ConfigSweep
 from alasio.config.table.config import AlasioConfigTable, ConfigRow
 from alasio.config.table.key import AlasioKeyTable
 from alasio.logger import logger
+
+if TYPE_CHECKING:
+    from alasio.config.alasio import alasio_model as scheduler
+    from ExampleMod.module.config.main import main_model as main
+
+pytestmark = [
+    pytest.mark.parallel,
+]
 
 
 class TestAlasioConfigBase:
@@ -123,7 +132,9 @@ class TestAlasioConfigBase:
         config = config_cls(self.TEST_CONFIG_NAME, task='')
 
         # Should not raise error
-        config.init_task()
+        with logger.mock_capture_writer() as capture:
+            config.init_task()
+        assert capture.concat() == ''
 
         # dict_value should be empty
         assert len(config._dict_row) == 0
@@ -252,8 +263,10 @@ class TestConfigModification:
 
     def test_save_empty_modifications(self, config):
         """Test save() with no modifications does nothing"""
-        result = config.save()
+        with logger.mock_capture_writer() as capture:
+            result = config.save()
         assert result is False
+        assert capture.concat() == ''
 
     def test_register_modify(self, config):
         """Test register_modify directly"""
@@ -301,8 +314,10 @@ class TestConfigEdgeCases:
 
         cfg = BadConfig(':memory:', task='Main')
 
-        with pytest.raises(DataInconsistent):
-            _ = cfg.BadGroup
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(DataInconsistent):
+                _ = cfg.BadGroup
+        assert capture.concat() == ''
 
     def test_group_construct_non_existent_model(self, config):
         """Test _group_construct with non-existent model file"""
@@ -313,9 +328,14 @@ class TestConfigEdgeCases:
             BadGroup: "nonexistent.NonExistentModel"
 
         cfg = BadConfig(':memory:', task='Main')
+        path = cfg.mod.resolve_config_path('nonexistent/nonexistent_model.py')
 
-        with pytest.raises(DataInconsistent):
-            _ = cfg.BadGroup
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(DataInconsistent):
+                _ = cfg.BadGroup
+        assert capture.concat() == f"""\
+WARNING | DataInconsistent: failed to import model.py "nonexistent/nonexistent_model.py": [Errno 2] No such file or directory: '{path}'
+"""
 
     def test_old_style_config_reference_raises_error(self, config):
         """Test old style Group_Arg reference raises clear error"""
@@ -326,36 +346,175 @@ class TestConfigEdgeCases:
 
     def test_cross_get_non_existent_task(self, config):
         """Test cross_get with non-existent task"""
-        result = config.cross_get('NonExistentTask', 'Scheduler', 'Enable')
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('NonExistentTask', 'Scheduler', 'Enable')
         assert result is None
+        assert capture.concat() == """\
+WARNING | cross_get failed, no such task: "NonExistentTask"
+"""
 
     def test_cross_get_non_existent_group(self, config):
         """Test cross_get with non-existent group"""
-        result = config.cross_get('Main', 'NonExistentGroup', 'Enable')
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('Main', 'NonExistentGroup', 'Enable')
         assert result is None
+        assert capture.concat() == """\
+WARNING | cross_get failed, no such group: "Main.NonExistentGroup"
+"""
 
     def test_cross_get_with_default(self, config):
         """Test cross_get with custom default value"""
-        result = config.cross_get('Main', 'NonExistentGroup', 'Enable', default=False)
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('Main', 'NonExistentGroup', 'Enable', default=False)
         assert result is False
+        assert capture.concat() == """\
+WARNING | cross_get failed, no such group: "Main.NonExistentGroup"
+"""
+
+    def test_cross_get_global_bind_group(self, config_cls):
+        """cross_get resolves a global_bind group to the row of its owner task"""
+        setup = config_cls(self.TEST_CONFIG_NAME, task='Device')
+        setup.Emulator.Serial = '127.0.0.1:5555'
+
+        config = config_cls(self.TEST_CONFIG_NAME, task='Main')
+        # Drop the bound cache so cross_get() must resolve the global_bind ref
+        config._dict_group.clear()
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('Main', 'Emulator', 'Serial')
+
+        assert result == '127.0.0.1:5555'
+        assert capture.concat() == ''
+        assert ('Device', 'Emulator') in config._dict_group
+
+    def test_cross_get_ignores_cross_task_scheduler(self, config, monkeypatch):
+        """A Scheduler group referenced from another task is ignored with a warning"""
+        index = dict(config.mod.task_index_data())
+        index['OpsiExplore'] = ModelTaskRef(
+            group={
+                'Scheduler': ModelGroupRef(file='alasio/alasio_model.py', cls='Scheduler', task='Main'),
+            },
+            config=ModelConfigRef(task=[], group=[]),
+        )
+        monkeypatch.setattr(config.mod, 'task_index_data', lambda: index)
+        config.mod.__dict__.pop('invalid_scheduler_refs', None)
+
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('OpsiExplore', 'Scheduler', 'Enable', default=False)
+
+        assert result is False
+        assert capture.concat() == (
+            'WARNING | DataInconsistent: Task "OpsiExplore" should not reference '
+            'scheduler group "Scheduler" of task "Main"\n'
+        )
+
+    def test_cross_get_ignores_global_bind_scheduler(self, config, monkeypatch):
+        """A Scheduler group declared under _global_bind is ignored with a warning"""
+        original = config.mod.task_index_data()
+        global_bind = original['_global_bind']
+        groups = dict(global_bind.group)
+        groups['Scheduler'] = ModelGroupRef(file='alasio/alasio_model.py', cls='Scheduler', task='Main')
+        index = dict(original)
+        index['_global_bind'] = ModelTaskRef(group=groups, config=global_bind.config)
+        monkeypatch.setattr(config.mod, 'task_index_data', lambda: index)
+        config.mod.__dict__.pop('invalid_scheduler_refs', None)
+
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('Alas', 'Scheduler', 'Enable', default=False)
+
+        assert result is False
+        assert capture.concat() == (
+            'WARNING | DataInconsistent: Global bind task should not have group "Scheduler"\n'
+        )
+
+    def test_cross_get_cross_task_group_warns_on_stale_row(self, config_cls):
+        """A conflicting non-owner row is ignored with a warning in favor of the owner row"""
+        owner = config_cls(self.TEST_CONFIG_NAME, task='OpsiGeneral')
+        owner.OpsiGeneral.OilLimit = 1234
+
+        # Simulate a row left under the referencing task by the old cross_set bug
+        AlasioConfigTable(self.TEST_CONFIG_NAME).upsert_row(
+            [ConfigRow(task='OpsiExplore', group='OpsiGeneral', value=msgpack_encode({'OilLimit': 999}))],
+            conflicts=('task', 'group'), updates='value')
+
+        config = config_cls(self.TEST_CONFIG_NAME, task='OpsiExplore')
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('OpsiExplore', 'OpsiGeneral', 'OilLimit')
+
+        assert result == 1234
+        assert capture.concat() == """\
+WARNING | DataInconsistent: group "OpsiExplore.OpsiGeneral" refers to "OpsiGeneral.OpsiGeneral", using the owner row and ignoring stale row "OpsiExplore.OpsiGeneral"
+"""
+
+    def test_cross_get_cross_task_group_ignores_identical_stale_row(self, config_cls):
+        """An identical non-owner row is harmless and does not log a warning"""
+        owner = config_cls(self.TEST_CONFIG_NAME, task='OpsiGeneral')
+        owner.OpsiGeneral.OilLimit = 1234
+        AlasioConfigTable(self.TEST_CONFIG_NAME).upsert_row(
+            [ConfigRow(task='OpsiExplore', group='OpsiGeneral', value=msgpack_encode({'OilLimit': 1234}))],
+            conflicts=('task', 'group'), updates='value')
+
+        config = config_cls(self.TEST_CONFIG_NAME, task='OpsiExplore')
+        with logger.mock_capture_writer() as capture:
+            result = config.cross_get('OpsiExplore', 'OpsiGeneral', 'OilLimit')
+
+        assert result == 1234
+        assert capture.concat() == ''
+
+    def test_cross_set_cross_task_group_saves_owner_row(self, config_cls):
+        """cross_set of a cross-task group records and saves the owner task row"""
+        config = config_cls(self.TEST_CONFIG_NAME, task='OpsiExplore')
+        config.auto_save = False
+        config.cross_set('OpsiExplore', 'OpsiGeneral', 'OilLimit', 2000)
+
+        assert list(config._modified) == [('OpsiGeneral', 'OpsiGeneral', 'OilLimit')]
+        assert config._modified[('OpsiGeneral', 'OpsiGeneral', 'OilLimit')].value == 2000
+
+        config.save()
+        fresh = config_cls(self.TEST_CONFIG_NAME, task='OpsiGeneral')
+        assert fresh.OpsiGeneral.OilLimit == 2000
+        assert ('OpsiExplore', 'OpsiGeneral') not in fresh._dict_row
+
+    def test_cross_set_global_bind_group_saves_owner_row(self, config_cls):
+        """cross_set of a global_bind group records and saves the owner task row"""
+        config = config_cls(self.TEST_CONFIG_NAME, task='Main')
+        config.auto_save = False
+        config.cross_set('Main', 'Emulator', 'Serial', '127.0.0.1:5555')
+
+        assert list(config._modified) == [('Device', 'Emulator', 'Serial')]
+        assert config._modified[('Device', 'Emulator', 'Serial')].value == '127.0.0.1:5555'
+
+        config.save()
+        fresh = config_cls(self.TEST_CONFIG_NAME, task='Device')
+        assert fresh.Emulator.Serial == '127.0.0.1:5555'
+        assert ('Main', 'Emulator') not in fresh._dict_row
 
     def test_cross_set_non_existent_group(self, config):
         """Test cross_set with non-existent group does not crash"""
-        config.cross_set('NonExistentTask', 'Scheduler', 'Enable', True)
+        with logger.mock_capture_writer() as capture:
+            config.cross_set('NonExistentTask', 'Scheduler', 'Enable', True)
+
+        assert capture.concat() == """\
+WARNING | cross_get failed, no such task: "NonExistentTask"
+WARNING | cross_set failed, no such group: "NonExistentTask.Scheduler"
+"""
 
     def test_cross_set_same_value(self, config):
         """Test cross_set with same value does not register modify"""
         config.auto_save = False
         # Scheduler.Enable default is False, set to False should do nothing
         modified_count_before = len(config._modified)
-        config.cross_set('Main', 'Scheduler', 'Enable', False)
+        with logger.mock_capture_writer() as capture:
+            config.cross_set('Main', 'Scheduler', 'Enable', False)
         assert len(config._modified) == modified_count_before
+        assert capture.concat() == ''
 
     def test_cross_set_different_value(self, config):
         """Test cross_set with different value registers modify"""
         config.auto_save = False
-        config.cross_set('Main', 'Scheduler', 'Enable', True)
+        with logger.mock_capture_writer() as capture:
+            config.cross_set('Main', 'Scheduler', 'Enable', True)
         assert len(config._modified) == 1
+        assert capture.concat() == ''
 
     def test_cross_set_and_get_roundtrip(self, config):
         """Test cross_set then cross_get roundtrip"""
@@ -392,7 +551,11 @@ class TestConfigEdgeCases:
         assert len(config._modified) == 1
 
         # Release
-        config.release()
+        with logger.mock_capture_writer() as capture:
+            config.release()
+        assert capture.concat() == """\
+ERROR | Trying to release config cache but having unsaved config modifications, this could lead to data inconsistency
+"""
 
         # Should have clear state
         assert len(config._dict_row) == 0
@@ -406,7 +569,11 @@ class TestConfigEdgeCases:
         config.Scheduler.Enable = True
 
         # Release and re-init
-        config.release()
+        with logger.mock_capture_writer() as capture:
+            config.release()
+        assert capture.concat() == """\
+ERROR | Trying to release config cache but having unsaved config modifications, this could lead to data inconsistency
+"""
         config.init_task()
 
         # Modified dict should be empty after re-init
@@ -618,10 +785,9 @@ class TestSaveBroadcast:
             config.Campaign.Name = 'not_a_map'
 
             assert bridge.sent == []
-            # The whole log is not asserted here: resolving the model of a group
-            # of a mod that is not importable as a package logs a DataInconsistent
-            # warning of its own, which depends on how this machine runs the mod
-            assert capture.fd.any_contains('Failed to save config')
+        assert capture.concat() == """\
+INFO | Failed to save config ":memory:", key=Main.Campaign.Name, error=ErrorInfo(msg="Invalid enum value 'not_a_map' - at `$.Name`", type=<ErrorType.INVALID_ENUM_VALUE>, loc=('Name',), ctx=ErrorCtx())
+"""
 
         # the value on disk (and so the one the frontend displays) is unchanged
         config.release()
@@ -633,10 +799,14 @@ class TestSaveBroadcast:
         config.Campaign.Mode = 'hard'
         bridge.sent.clear()
 
-        with config.batch_set():
-            config.Campaign.Name = '13-4'
-            config.Campaign.Mode = 'not_a_mode'
+        with logger.mock_capture_writer() as capture:
+            with config.batch_set():
+                config.Campaign.Name = '13-4'
+                config.Campaign.Mode = 'not_a_mode'
 
+        assert capture.concat() == """\
+INFO | Failed to save config ":memory:", key=Main.Campaign.Mode, error=ErrorInfo(msg="Invalid enum value 'not_a_mode' - at `$.Mode`", type=<ErrorType.INVALID_ENUM_VALUE>, loc=('Mode',), ctx=ErrorCtx())
+"""
         assert bridge.sent == []
 
         # nothing was written
@@ -711,13 +881,17 @@ class TestSweepAtTaskStart:
         """The task reads the value the pass writes, the write-back follows"""
         self.put('Main', 'Scheduler', b'not_msgpack_data')
 
-        config.init_task('Main')
-        # The task holds the value a pass would write, so it does not wait
-        assert config.Scheduler.Enable is False
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            # The task holds the value a pass would write, so it does not wait
+            assert config.Scheduler.Enable is False
+            config.request_sweep()
+            self.wait(config)
 
         assert self.get('Main', 'Scheduler') == b'\x80'
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
     def test_a_valid_row_is_not_rewritten(self, config):
         """A row already stored the way its model writes it needs no lock"""
@@ -730,9 +904,10 @@ class TestSweepAtTaskStart:
             c.connection.set_trace_callback(statements.append)
             conn = c.connection
         try:
-            config.init_task('Main')
-            config.request_sweep()
-            self.wait(config)
+            with logger.mock_capture_writer() as capture:
+                config.init_task('Main')
+                config.request_sweep()
+                self.wait(config)
         finally:
             conn.set_trace_callback(None)
 
@@ -742,6 +917,8 @@ class TestSweepAtTaskStart:
             if sql.lstrip().upper().startswith(('UPDATE', 'DELETE', 'BEGIN'))
         ]
         assert writes == []
+        # A pass that writes nothing logs nothing
+        assert capture.concat() == ''
 
     def test_an_older_row_is_compacted_at_task_start(self, config):
         """A row an older model wrote is rewritten once, beside the task start"""
@@ -754,9 +931,6 @@ class TestSweepAtTaskStart:
             c.connection.set_trace_callback(statements.append)
             conn = c.connection
         try:
-            # The bind itself resolves the models of every group of the task,
-            # and this mod is not importable as a package here: its warnings are
-            # not about the pass, which is the only thing captured
             config.init_task('Main')
             with logger.mock_capture_writer() as capture:
                 config.request_sweep()
@@ -796,9 +970,10 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
             self.wait(config)
 
         assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
-        assert capture.fd.any_contains('cannot be default constructed')
-        assert capture.fd.any_contains(
-            'Config data validation failed at ":memory:" Main.Scheduler')
+        assert capture.concat() == """\
+WARNING | Class "SchedulerUedit" in "alasio/alasio_model.py" cannot be default constructed
+WARNING | Config data validation failed at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
     def test_an_empty_row_without_defaults_is_not_checked(self, config, monkeypatch):
         """A reset row is the same setting as no row, and no row is not checked"""
@@ -820,8 +995,9 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         assert self.get('Main', 'Scheduler') == b'\x80'
         # The read path still says the group cannot be built; the pass is silent
-        assert capture.fd.any_contains('cannot be default constructed')
-        assert not capture.fd.any_contains('Config data validation failed')
+        assert capture.concat() == """\
+WARNING | Class "SchedulerUedit" in "alasio/alasio_model.py" cannot be default constructed
+"""
 
     def test_the_pass_runs_off_the_task_start(self, config, monkeypatch):
         """The explicit request returns while the pass is still running"""
@@ -838,15 +1014,19 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         monkeypatch.setattr(ConfigSweep, 'run', run)
 
-        config.init_task('Main')
-        config.request_sweep()
-        assert entered.wait(timeout=10)
-        # The pass has not written yet, the task has already started
-        assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            assert entered.wait(timeout=10)
+            # The pass has not written yet, the task has already started
+            assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
 
-        leave.set()
-        self.wait(config)
+            leave.set()
+            self.wait(config)
         assert self.get('Main', 'Scheduler') == b'\x80'
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
     def test_a_release_does_not_empty_the_snapshot_of_a_running_pass(self, config, monkeypatch):
         """The scheduler releases the config right after the task start"""
@@ -866,16 +1046,20 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         monkeypatch.setattr(ConfigSweep, 'run', run)
 
-        config.init_task('Main')
-        config.request_sweep()
-        assert entered.wait(timeout=10)
-        # What _wait_future() does when the task is not due yet
-        config.release()
-        leave.set()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            assert entered.wait(timeout=10)
+            # What _wait_future() does when the task is not due yet
+            config.release()
+            leave.set()
+            self.wait(config)
 
         assert seen == [{('Main', 'Scheduler'): b'not_msgpack_data'}]
         assert self.get('Main', 'Scheduler') == b'\x80'
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
     def test_a_release_during_the_scan_does_not_truncate_the_pass(self, config, monkeypatch):
         """A release between counting the rows and reading them keeps every row"""
@@ -891,11 +1075,15 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         monkeypatch.setattr(config.mod, 'get_sweep_refs', get_sweep_refs)
 
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
 
         assert self.get('Main', 'Scheduler') == b'\x80'
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
     def test_a_config_of_another_mod_is_not_swept(self, config):
         """A config that records another mod is not ours to rewrite"""
@@ -912,9 +1100,9 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
         # The pass is never built, so the row keeps the bytes of the other mod
         assert config._sweep is None
         assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
-        assert capture.fd.any_contains(
-            'Loading config=":memory:" mod="another_mod" as mod="example_mod", '
-            'maybe wrong config? Config data sweep is skipped for it.')
+        assert capture.concat() == """\
+WARNING | Loading config=":memory:" mod="another_mod" as mod="example_mod", maybe wrong config? Config data sweep is skipped for it.
+"""
 
     def test_the_mod_check_is_cached_until_the_table_is_released(self, config):
         """The key table is read once per load, not on every sweep request"""
@@ -927,8 +1115,12 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
         assert config._mod_mismatch is False
 
         config.release()
-        config.init_task('Main')
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
         assert config._mod_mismatch is True
+        assert capture.concat() == """\
+WARNING | Loading config=":memory:" mod="another_mod" as mod="example_mod", maybe wrong config? Config data sweep is skipped for it.
+"""
 
     def test_a_failed_pass_does_not_block_the_task(self, config, monkeypatch):
         """A sweep that raises is a warning: the task starts anyway"""
@@ -946,8 +1138,9 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         assert config.Scheduler.Enable is False
         assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
-        assert capture.fd.any_contains(
-            'Config data sweep failed at ":memory:": database is locked')
+        assert capture.concat() == """\
+WARNING | Config data sweep failed at ":memory:": database is locked
+"""
 
     def test_the_second_task_start_does_not_sweep_again(self, config, monkeypatch):
         """One pass per worker process: a later start runs nothing"""
@@ -961,32 +1154,44 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
 
         monkeypatch.setattr(ConfigSweep, 'run', run)
 
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
         assert passes == [{('Main', 'Scheduler'): b'not_msgpack_data'}]
         assert self.get('Main', 'Scheduler') == b'\x80'
 
         # Even a snapshot read again does not start a second pass
-        config.release()
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.release()
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
         assert len(passes) == 1
+        assert capture.concat() == ''
 
     def test_a_row_broken_after_the_pass_still_reads_as_the_fallback(self, config):
         """A later break is answered by the read path, not by another pass"""
         self.put('Main', 'Scheduler', b'not_msgpack_data')
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
         # Someone stores a value this process will never judge
         self.put('Main', 'Scheduler', b'still_not_msgpack')
-        config.release()
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.release()
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
+        assert capture.concat() == ''
 
         # The task gets the same value a sweep would have written, and the
         # row is left as it is: a second pass is the sweep's job
@@ -996,9 +1201,13 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
     def test_a_started_pass_answers_without_the_lock(self, config):
         """A task switch must not wait for the pass that is still running"""
         self.put('Main', 'Scheduler', b'not_msgpack_data')
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
         lock = config._sweep._lock
         assert lock.acquire(timeout=5)
@@ -1011,13 +1220,15 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
                 config.request_sweep()
                 answered.set()
 
-            caller = threading.Thread(target=request)
-            caller.start()
-            assert answered.wait(timeout=5)
-            caller.join(timeout=5)
+            with logger.mock_capture_writer() as capture:
+                caller = threading.Thread(target=request)
+                caller.start()
+                assert answered.wait(timeout=5)
+                caller.join(timeout=5)
             assert not caller.is_alive()
             # The answer was "no pass", nothing was started again
             assert config._sweep._thread is None
+            assert capture.concat() == ''
         finally:
             lock.release()
 
@@ -1025,9 +1236,13 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
         """The snapshot lives in the thread, which is gone when the pass ends"""
         self.put('Main', 'Scheduler', b'not_msgpack_data')
 
-        config.init_task('Main')
-        config.request_sweep()
-        self.wait(config)
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+            config.request_sweep()
+            self.wait(config)
+        assert capture.concat() == """\
+WARNING | Config data validated at ":memory:" Main.Scheduler: MessagePack data is malformed: trailing characters (byte 1)
+"""
 
         assert config._sweep._started is True
         assert config._sweep._thread is None
@@ -1037,7 +1252,9 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
         """Binding a task reads the rows, it does not hand them to a pass"""
         self.put('Main', 'Scheduler', b'not_msgpack_data')
 
-        config.init_task('Main')
+        with logger.mock_capture_writer() as capture:
+            config.init_task('Main')
+        assert capture.concat() == ''
 
         assert config._sweep is None
         assert self.get('Main', 'Scheduler') == b'not_msgpack_data'
@@ -1077,7 +1294,9 @@ INFO | Config data compacted at ":memory:" Main.Scheduler: Object contains unkno
             entry = example_mod.entry
             Scheduler: "scheduler.Scheduler"
 
-        config = MyConfig('template_sweep_test', task='Main')
-        config.request_sweep()
+        with logger.mock_capture_writer() as capture:
+            config = MyConfig('template_sweep_test', task='Main')
+            config.request_sweep()
 
         assert config._sweep is None
+        assert capture.concat() == ''

@@ -132,6 +132,73 @@ class HttpClient(HttpClientBase):
         if self._own_client and client is not None:
             client.close()
 
+    def retry(self, url, attempt, attempts=HttpClientBase.REQUEST_ATTEMPTS):
+        """
+        Run one attempt of a request, and run it again while it fails with
+        an error this client retries.
+
+        Args:
+            url (str): URL of the request, for the log of a failed attempt
+            attempt (Callable[[], Any]): One attempt, called with no
+                argument; it must leave nothing of a failed attempt behind,
+                a retry starts from the beginning
+            attempts (int): Attempts of the request. Defaults to
+                REQUEST_ATTEMPTS, a single-shot request passes 1
+
+        Returns:
+            Any: What the attempt that succeeded returned
+
+        Raises:
+            Exception: The failure of the last attempt, when no attempt is
+                left or the failure is not an error this client retries
+        """
+        retry_errors = self.retry_errors()
+        for index in range(attempts):
+            if index:
+                # a transport error is often a one-off blip of the
+                # network: wait a moment, then run the same request from
+                # scratch
+                time.sleep(self.RETRY_BACKOFF)
+            try:
+                return attempt()
+            except Exception as e:
+                # every failed attempt is logged; only an error of
+                # retry_errors() is retried while an attempt is left
+                self._log_attempt_failure(url, index, attempts, e)
+                if not isinstance(e, retry_errors) or index + 1 >= attempts:
+                    raise
+
+    def request_once(self, method, url, headers=None, timeout=None, **kwargs):
+        """
+        Send one request attempt, without retry.
+
+        A caller that owns the retry loop (for example a caller wrapping each
+        attempt in its own concurrency limiter) calls this per attempt and
+        passes the attempt to retry(). The timeout is resolved and status
+        classified exactly as request().
+
+        Args:
+            method (str): Http method, e.g. 'GET'
+            url (str): URL to request
+            headers (dict, optional): Request headers
+            timeout (float | httpx2.Timeout, optional): Request
+                timeout, the default timeout of the class when not
+                given, see request()
+            **kwargs: Any other argument of httpx2.Client.request()
+
+        Returns:
+            httpx2.Response: The response
+
+        Raises:
+            httpx2.HTTPError: If the request fails or the server answers a
+                status error
+        """
+        timeout = self._get_timeout(timeout)
+        client = self._get_client()
+        response = client.request(method, url, headers=headers, timeout=timeout, **kwargs)
+        self._raise_for_status(response)
+        return response
+
     def request(self, method, url, headers=None, timeout=None, attempts=HttpClientBase.REQUEST_ATTEMPTS, **kwargs):
         """
         Send one http request and return its response, retrying a
@@ -175,25 +242,11 @@ class HttpClient(HttpClientBase):
                 of the last attempt, or the status error of the server
         """
         timeout = self._get_timeout(timeout)
-        client = self._get_client()
-        retry_errors = self.retry_errors()
-        for attempt in range(attempts):
-            if attempt:
-                # a transport error is often a one-off blip of the
-                # network: wait a moment, then retry the same request
-                time.sleep(self.RETRY_BACKOFF)
-            try:
-                response = client.request(method, url, headers=headers, timeout=timeout, **kwargs)
-                self._raise_for_status(response)
-                return response
-            except Exception as e:
-                # every failed attempt is logged; only an error of
-                # retry_errors() is retried while an attempt is left,
-                # every other one (an http status error, ...) is raised
-                # as it is
-                self._log_attempt_failure(url, attempt, attempts, e)
-                if not isinstance(e, retry_errors) or attempt + 1 >= attempts:
-                    raise
+
+        def attempt():
+            return self.request_once(method, url, headers=headers, timeout=timeout, **kwargs)
+
+        return self.retry(url, attempt, attempts)
 
     def get(self, url, headers=None, timeout=None, attempts=HttpClientBase.REQUEST_ATTEMPTS, **kwargs):
         """
@@ -249,6 +302,31 @@ class HttpClient(HttpClientBase):
         return self.request(
             'HEAD', url, headers=headers, timeout=timeout, attempts=attempts, **kwargs)
 
+    def stream_once(self, url, consume, headers=None, timeout=None, **kwargs):
+        """
+        Send one streamed request attempt, without retry.
+
+        A caller that owns the retry loop (for example a caller wrapping each
+        attempt in its own concurrency limiter) calls this per attempt and
+        passes the attempt to retry(). The status is classified exactly as
+        stream().
+
+        Args:
+            url (str): URL to request
+            consume (Callable[[httpx2.Response], Any]): Consumer of one
+                attempt, called with the open response
+            headers (dict, optional): Request headers
+            timeout (float | httpx2.Timeout, optional): Request
+                timeout, the default timeout of the class when not
+                given, see request()
+            **kwargs: Any other argument of httpx2.Client.stream()
+        """
+        timeout = self._get_timeout(timeout)
+        client = self._get_client()
+        with client.stream('GET', url, headers=headers, timeout=timeout, **kwargs) as response:
+            self._raise_for_status(response)
+            consume(response)
+
     def stream(self, url, consume, headers=None, timeout=None, attempts=HttpClientBase.REQUEST_ATTEMPTS,
                **kwargs):
         """
@@ -289,24 +367,8 @@ class HttpClient(HttpClientBase):
             Exception: The failure of the consumer, raised as-is
         """
         timeout = self._get_timeout(timeout)
-        client = self._get_client()
-        retry_errors = self.retry_errors()
-        for attempt in range(attempts):
-            if attempt:
-                # a transport error is often a one-off blip of the
-                # network: wait a moment, then retry the same transfer
-                time.sleep(self.RETRY_BACKOFF)
-            try:
-                with client.stream('GET', url, headers=headers, timeout=timeout, **kwargs) as response:
-                    self._raise_for_status(response)
-                    consume(response)
-                return
-            except Exception as e:
-                # every failed attempt is logged; only an error of
-                # retry_errors() (of the transfer or of the consumer) is
-                # retried while an attempt is left, every other one (a
-                # status error, a check of the consumer) is raised as it
-                # is
-                self._log_attempt_failure(url, attempt, attempts, e)
-                if not isinstance(e, retry_errors) or attempt + 1 >= attempts:
-                    raise
+
+        def attempt():
+            self.stream_once(url, consume, headers=headers, timeout=timeout, **kwargs)
+
+        self.retry(url, attempt, attempts)

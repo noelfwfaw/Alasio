@@ -1,5 +1,6 @@
 from typing import Dict, List, Literal, Union
 
+import httpx2
 import yaml
 from msgspec import Meta, Struct, field
 from typing_extensions import Annotated
@@ -175,6 +176,86 @@ def require_valid(config):
         raise ConfigError(f'Cannot read "{config.file}": {reasons}')
 
 
+def require_formatted(config):
+    """
+    Refuse a config whose source is not the formatted output of its model.
+
+    A deploy config is kept in the repository as the formatted output of its
+    model: every field with its value and the help comments of every field. A
+    model that adds a field or changes the help of a field makes a config
+    written by an earlier version differ; the CI entry refuses such a file
+    before any step, so the file is updated and committed instead of drifting
+    silently from the model.
+
+    The comparison ignores the newline style of the source: a checkout with
+    CRLF line endings holds the same text as the LF text the model writes.
+    Update a file with ``python -m alasio.deploy_dev.example.update <file>``
+    or call update_config() of the same module from a config generator.
+
+    Args:
+        config (YamlConfig): Config read from source, see YamlConfig.from_source
+
+    Raises:
+        ConfigError: If the config was not read from source, or its source
+            differs from the formatted text of the current model
+    """
+    source = config.source
+    if source is None:
+        raise ConfigError(
+            f'Cannot check the format of "{config.file}": the config was not read from source')
+    if isinstance(source, str):
+        old = source
+    else:
+        try:
+            old = source.decode('utf-8')
+        except UnicodeDecodeError:
+            old = None
+    if old is not None and old.replace('\r\n', '\n').replace('\r', '\n') == config.formatted_text():
+        return
+    raise ConfigError(
+        f'Config "{config.file}" is not the formatted output of the current model: '
+        f'run "python -m alasio.deploy_dev.example.update {config.file}" to update it, '
+        f'then commit the change')
+
+
+def read_config_type_source(source, source_name='<config>'):
+    """
+    Read the Type of a config from raw yaml bytes, and nothing else.
+
+    Args:
+        source (bytes): Raw yaml content
+        source_name (str): Name of the config used in error messages. Defaults
+            to '<config>'
+
+    Returns:
+        str: 'pack' or 'git' for a config that declares one, '' for a config
+            that holds no Type key
+
+    Raises:
+        ConfigError: If the content is not a readable yaml mapping, or declares
+            a Type that is not one of CONFIG_TYPES
+    """
+    try:
+        content = yaml_loads(source)
+    except yaml.YAMLError as e:
+        raise ConfigError(
+            f'Cannot read the Type of "{source_name}", the file is not readable yaml: {e}') from None
+    if content is None:
+        # an empty file, or one that holds comments only
+        return ''
+    if not isinstance(content, dict):
+        raise ConfigError(
+            f'Cannot read the Type of "{source_name}", the file is not a yaml mapping')
+    value = content.get('Type')
+    if value is None or value == '':
+        return ''
+    if value not in CONFIG_TYPES:
+        raise ConfigError(
+            f'Unknown Type {value!r} in "{source_name}", '
+            f'expected one of {", ".join(CONFIG_TYPES)}')
+    return value
+
+
 def read_config_type(file):
     """
     Read the Type of a config file, from the raw yaml and nothing else.
@@ -206,24 +287,31 @@ def read_config_type(file):
         return None
     except OSError as e:
         raise ConfigError(f'Cannot read the Type of "{file}": {e}') from None
-    try:
-        content = yaml_loads(data)
-    except yaml.YAMLError as e:
+    return read_config_type_source(data, file)
+
+
+def _check_config_type_value(type_value, expected, file):
+    """
+    Refuse a config Type that does not belong to the expected server.
+
+    Args:
+        type_value (str): The Type of the file, '' when missing
+        expected (str): 'pack' or 'git', the TYPE of the reader
+        file (str): Name of the config, for the message
+
+    Raises:
+        ConfigError: If the config belongs to the other Type
+    """
+    if config_type_matches(type_value, expected):
+        return
+    if not type_value:
+        # only the git reader gets here: a missing Type is a pack config
         raise ConfigError(
-            f'Cannot read the Type of "{file}", the file is not readable yaml: {e}') from None
-    if content is None:
-        # an empty file, or one that holds comments only
-        return ''
-    if not isinstance(content, dict):
-        raise ConfigError(f'Cannot read the Type of "{file}", the file is not a yaml mapping')
-    value = content.get('Type')
-    if value is None or value == '':
-        return ''
-    if value not in CONFIG_TYPES:
-        raise ConfigError(
-            f'Unknown Type {value!r} in "{file}", '
-            f'expected one of {", ".join(CONFIG_TYPES)}')
-    return value
+            f'The config holds no Type, a "{expected}" config declares it, '
+            f'add "Type: {expected}" to the file, file="{file}"')
+    raise ConfigError(
+        f'The config declares Type "{type_value}", this server reads '
+        f'"{expected}" configs only, file="{file}"')
 
 
 def config_type_matches(type_value, expected):
@@ -266,19 +354,27 @@ def check_config_type(file, expected):
         # the file does not exist, the reader creates it from its own model and
         # the created file carries the Type of that model
         return
-    if config_type_matches(type_value, expected):
-        return
-    if not type_value:
-        # only the git reader gets here: a missing Type is a pack config
-        raise ConfigError(
-            f'The config holds no Type, a "{expected}" config declares it, '
-            f'add "Type: {expected}" to the file, file="{file}"')
-    raise ConfigError(
-        f'The config declares Type "{type_value}", this server reads '
-        f'"{expected}" configs only, file="{file}"')
+    _check_config_type_value(type_value, expected, file)
 
 
-class RepoConfig(Struct):
+def check_config_type_source(source, expected, source_name='<config>'):
+    """
+    Refuse config bytes that belong to the other server.
+
+    Args:
+        source (bytes): Raw yaml content
+        expected (str): 'pack' or 'git', the TYPE of the reader
+        source_name (str): Name of the config in error messages. Defaults to
+            '<config>'
+
+    Raises:
+        ConfigError: If the content declares the other Type or cannot be read
+    """
+    type_value = read_config_type_source(source, source_name)
+    _check_config_type_value(type_value, expected, source_name)
+
+
+class RepoConfig(Struct, forbid_unknown_fields=True):
     """
     Clone repo to repo/{config file name}
     set git remote "origin" to {Remote}
@@ -297,7 +393,7 @@ class RepoConfig(Struct):
     ]})] = "master"
 
 
-class LookbackConfig(Struct):
+class LookbackConfig(Struct, forbid_unknown_fields=True):
     """
     Generate update packs from lookback commits to latest commit.
     The strictest restriction below will be followed
@@ -343,7 +439,7 @@ class LookbackConfig(Struct):
     ]})] = ""
 
 
-class EnvConfig(Struct):
+class EnvConfig(Struct, forbid_unknown_fields=True):
     """
     The environment of the machine the pack server runs on
     """
@@ -362,9 +458,9 @@ class RemoteBase(Struct, forbid_unknown_fields=True):
     The publish settings every remote has, whatever its driver
     """
     Concurrency: Annotated[int, Meta(extra={"help": [
-        "Concurrent transfers in flight to this remote, 1 to 8",
-        "Past 8 the queue only moves into the connection pool, the uplink is the limit",
-    ]})] = 4
+        "Concurrent transfers in flight to the origin of this remote, 1 to 16",
+        "Past 16 the queue only moves into the connection pool, the uplink is the limit",
+    ]})] = 8
     GraceSeconds: Annotated[int, Meta(ge=1, extra={"help": [
         "Retire grace of this remote in seconds",
         "A generation the mirror no longer serves is kept for this long after the",
@@ -375,8 +471,9 @@ class RemoteBase(Struct, forbid_unknown_fields=True):
     ]})] = 3600
     EnvPrefix: Annotated[str, Meta(extra={"help": [
         "Environment variable prefix of the credentials of this remote",
-        "'' for the default prefix of the driver: ALASIO_COS for 'cos'",
+        "'' for the default prefix of the driver: ALASIO_COS for 'cos', ALASIO_123PAN_WEBDAV for 'webdav'",
         "'ALASIO_COS_BACKUP' -> ALASIO_COS_BACKUP_SECRET_ID / _SECRET_KEY",
+        "'ALASIO_123PAN_WEBDAV' -> ALASIO_123PAN_WEBDAV_USERNAME / _PASSWORD",
     ]})] = ""
     TimeoutSeconds: Annotated[int, Meta(ge=1, extra={"help": [
         "Read/write timeout of one request",
@@ -407,22 +504,42 @@ class CosRemote(RemoteBase, tag='cos', tag_field='Driver'):
 
 class WebDavRemote(RemoteBase, tag='webdav', tag_field='Driver'):
     """
-    A WebDAV collection; the Driver key of the file reads 'webdav'
+    A 123pan WebDAV collection; the Driver key of the file reads 'webdav'
 
-    The driver is not implemented yet: the entry is accepted by the model so a
-    config that mentions one is not rewritten with the entry dropped, and the
-    store factory refuses it with a message that says so.
+    The credentials are USERNAME / PASSWORD under EnvPrefix (default
+    ALASIO_123PAN_WEBDAV). DirectBaseUrl enables the public direct-link channel of
+    the skip proof; it is optional: '' keeps every proof on the WebDAV digest
+    (slower, the publication still works).
     """
     BaseUrl: Annotated[str, Meta(extra={"help": [
         "URL of the collection that holds the workspaces, no trailing slash",
         "The object URL is {BaseUrl}/{workspace}/{relative path}",
         "The origin, never a CDN domain: the publication lists and writes the origin",
-        "Example: 'https://nas.example:5006/dav/pack'",
+        "Example: 'https://webdav.123pan.cn/webdav'",
     ]})] = ""
-    VerifyTls: Annotated[bool, Meta(extra={"help": [
-        "Verify the TLS certificate of the server",
-        "false only for a self-signed host in a network you trust",
-    ]})] = True
+    DirectBaseUrl: Annotated[str, Meta(extra={"help": [
+        "Direct-link base url of the public readback channel, no trailing slash",
+        "Example: 'https://vip.123pan.cn/{uid}/pack'",
+        "Optional: '' disables CDN readback: every object is proven through the server digest",
+        "The publication still works without it, just slower (no readback channel)",
+        "Must include the uid and the extra pack/ collection below BaseUrl",
+        "Must be http(s) and carry no query, fragment or credentials",
+    ]})] = ""
+    ReadbackConcurrency: Annotated[int, Meta(extra={"help": [
+        "Concurrent direct-link readbacks in flight to the CDN, 1 to 16",
+        "Separate from Concurrency: the CDN is another host with its own budget",
+        "Only used when DirectBaseUrl enables the direct-link channel",
+    ]})] = 8
+    ReadbackTimeoutSeconds: Annotated[int, Meta(ge=1, extra={"help": [
+        "Read/write timeout of one direct-link readback in seconds",
+        "Separate from TimeoutSeconds, which covers one WebDAV request",
+        "Only used when DirectBaseUrl enables the direct-link channel",
+    ]})] = 30
+    ReadbackMaxBytes: Annotated[int, Meta(ge=0, extra={"help": [
+        "Maximum bytes read back per file through the direct link; 0 disables it",
+        "It is only the upper bound of the readback channel, not a static split:",
+        "WebDAV proves the largest pending objects and CDN the smallest ones",
+    ]})] = 1 << 20
 
 
 # the discriminant is the Driver key: msgspec picks the variant from it and
@@ -430,7 +547,7 @@ class WebDavRemote(RemoteBase, tag='webdav', tag_field='Driver'):
 RemoteConfig = Union[CosRemote, WebDavRemote]
 
 
-class PackRepoModel(Struct):
+class PackRepoModel(Struct, forbid_unknown_fields=True):
     """
     1. Workspace is always `pack/{Author}_{Repo}_{Branch}`
     2. Generate full packs and update packs for repo
@@ -463,6 +580,10 @@ class PackRepoModel(Struct):
     output of the server, so the server downloading from it would be a chicken
     and egg problem. The machine of the server reaches the indexes itself, or
     through `Env.Proxy` when it cannot.
+
+    Every section refuses a key it does not declare: a typo of a key is an
+    error in `errors` instead of a silent fallback to the default, so a run
+    refuses the file rather than generating on a value nobody wrote.
     """
     Type: ConfigTypeField = 'pack'
     Repo: RepoConfig = field(default_factory=RepoConfig)
@@ -476,12 +597,21 @@ class PackRepoModel(Struct):
         "Credentials are read from the environment, never written here",
         "Example:",
         "  Publish:",
-        "    cos-main:",
+        "    tencent-cos:",
         "      Driver: 'cos'",
         "      Bucket: 'alasio-1250000000'",
         "      Region: 'ap-guangzhou'",
         "      Prefix: 'pack'",
         "      EnvPrefix: 'ALASIO_COS'",
+        "    123pan-webdav:",
+        "      Driver: 'webdav'",
+        "      BaseUrl: 'https://webdav.123pan.cn/webdav'",
+        "      DirectBaseUrl: 'https://vip.123pan.cn/{uid}/pack'",
+        "      ReadbackConcurrency: 8",
+        "      ReadbackTimeoutSeconds: 30",
+        "      ReadbackMaxBytes: 1048576",
+        "      EnvPrefix: 'ALASIO_123PAN_WEBDAV'",
+        "      123pan credentials are read from ALASIO_123PAN_WEBDAV_USERNAME / ALASIO_123PAN_WEBDAV_PASSWORD",
     ]})] = field(default_factory=dict)
 
     @property
@@ -546,7 +676,7 @@ class PackRepoConfig(YamlConfig):
         config = PackRepoConfig('LmeSzinc_AzurLaneAutoScript_master.yaml')
         config.data.Repo.Remote
         config.data.Lookback.MaxCommitDay
-        config.data.Publish['cos-main']
+        config.data.Publish['tencent-cos']
     """
 
     # folder of the config files, relative to the run directory
@@ -573,6 +703,37 @@ class PackRepoConfig(YamlConfig):
         check_config_type(self.file, self.TYPE)
         self._check_repo()
         self._check_env()
+
+    @classmethod
+    def from_source(cls, source, source_name='<config>'):
+        """
+        Read a pack config from raw yaml bytes, without touching a local file.
+
+        The config of the CI entry comes from a git blob, so it has no path on
+        the local working tree. The model, the Type check and the required
+        field checks are the same as the file reader, but the content is never
+        written back and no run directory is consulted.
+
+        Args:
+            source (bytes): Raw yaml content
+            source_name (str): Name of the config in messages, e.g. the path in
+                the repository. Defaults to '<config>'
+
+        Returns:
+            PackRepoConfig: The reader of the config
+
+        Raises:
+            ConfigError: If the Type, Author, Repo, Remote, Branch or Env.Proxy
+                is not usable
+        """
+        # before the first read of the data: the model would write the file
+        # back with its defaults, and this content may be the config of the
+        # other server, which shares Repo / Lookback / Publish with this one
+        check_config_type_source(source, cls.TYPE, source_name)
+        config = super().from_source(source, PackRepoModel, source_name)
+        config._check_repo()
+        config._check_env()
+        return config
 
     @classmethod
     def write_template(cls):
@@ -656,9 +817,6 @@ class PackRepoConfig(YamlConfig):
         proxy = self.data.Env.Proxy
         if not proxy:
             return
-        # httpx2 is imported lazily: the package resolves its own version with
-        # importlib.metadata at import time
-        import httpx2
         try:
             url = httpx2.Proxy(proxy).url
         except ValueError as e:

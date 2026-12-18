@@ -136,6 +136,30 @@ class TestCreateFile:
         fs.rmtree(join(fs, 'a.txt'))
         assert not fs.exists(join(fs, 'a.txt'))
 
+    def test_rmtree_removes_symlinks(self, fs):
+        """rmtree() should remove the symlinks under the directory."""
+        fs.create_file(join(fs, 'target.txt'), contents='data')
+        fs.create_file(join(fs, 'folder', 'a.txt'))
+        fs.create_symlink(join(fs, 'folder', 'link'), join(fs, 'target.txt'))
+        fs.create_symlink(join(fs, 'folder', 'dangling'), join(fs, 'missing.txt'))
+        fs.create_symlink(join(fs, 'folder', 'sub', 'link'), join(fs, 'target.txt'))
+        fs.rmtree(join(fs, 'folder'))
+        assert not fs.exists(join(fs, 'folder'))
+        assert not os.path.lexists(join(fs, 'folder', 'link'))
+        assert not os.path.lexists(join(fs, 'folder', 'dangling'))
+        assert not os.path.lexists(join(fs, 'folder', 'sub', 'link'))
+        assert list(fs._symlinks) == []
+        # the link targets outside the folder are untouched
+        assert open(join(fs, 'target.txt')).read() == 'data'
+
+    def test_rmtree_does_not_remove_links_outside(self, fs):
+        """rmtree() should keep a symlink to the removed folder."""
+        fs.create_file(join(fs, 'folder', 'a.txt'))
+        fs.create_symlink(join(fs, 'link'), join(fs, 'folder'))
+        fs.rmtree(join(fs, 'folder'))
+        assert os.path.islink(join(fs, 'link'))
+        assert os.readlink(join(fs, 'link')) == join(fs, 'folder')
+
 
 class TestOpenModes:
     """The open() mode handling."""
@@ -196,6 +220,30 @@ class TestOpenModes:
         with open(join(fs, 'a.txt'), 'w') as f:
             f.write('new')
         assert open(join(fs, 'a.txt')).read() == 'new'
+
+    def test_write_truncates_updates_mtime(self, fs):
+        """Write mode truncating a non-empty file should update mtime."""
+        fs.create_file(join(fs, 'a.txt'), contents='old')
+        os.utime(join(fs, 'a.txt'), (111.0, 222.0))
+        with open(join(fs, 'a.txt'), 'w') as f:
+            pass
+        assert os.stat(join(fs, 'a.txt')).st_mtime > 222.0
+
+    def test_write_truncates_empty_file_keeps_mtime(self, fs):
+        """Write mode on an already empty file should leave mtime unchanged."""
+        fs.create_file(join(fs, 'a.txt'), contents='')
+        os.utime(join(fs, 'a.txt'), (111.0, 222.0))
+        with open(join(fs, 'a.txt'), 'w') as f:
+            pass
+        assert os.stat(join(fs, 'a.txt')).st_mtime == 222.0
+
+    def test_append_does_not_update_mtime_on_open(self, fs):
+        """Opening an existing file in append mode should not update mtime."""
+        fs.create_file(join(fs, 'a.txt'), contents='old')
+        os.utime(join(fs, 'a.txt'), (111.0, 222.0))
+        with open(join(fs, 'a.txt'), 'a'):
+            pass
+        assert os.stat(join(fs, 'a.txt')).st_mtime == 222.0
 
     def test_append(self, fs):
         """Append mode should write at the end."""
@@ -549,6 +597,99 @@ class TestSymlink:
         assert os.readlink(join(fs, 'link2')) == join(fs, 'a.txt')
         assert not os.path.exists(join(fs, 'link'))
 
+    def test_rename_dir_moves_links(self, fs):
+        """rename() of a directory should move the links under it."""
+        fs.create_file(join(fs, 'outside', 'target.txt'), contents='data')
+        fs.create_file(join(fs, 'd1', 'a.txt'), contents='local')
+        os.symlink('a.txt', join(fs, 'd1', 'rel_link'))
+        os.symlink(join(fs, 'outside', 'target.txt'), join(fs, 'd1', 'abs_link'))
+        fs.create_file(join(fs, 'd1', 'sub', 'b.txt'), contents='nested')
+        os.symlink('b.txt', join(fs, 'd1', 'sub', 'nested_link'))
+        os.rename(join(fs, 'd1'), join(fs, 'd2'))
+        assert not os.path.lexists(join(fs, 'd1'))
+        assert os.path.islink(join(fs, 'd2', 'rel_link'))
+        assert os.readlink(join(fs, 'd2', 'rel_link')) == 'a.txt'
+        assert open(join(fs, 'd2', 'rel_link')).read() == 'local'
+        assert os.path.islink(join(fs, 'd2', 'abs_link'))
+        assert os.readlink(join(fs, 'd2', 'abs_link')) == join(fs, 'outside', 'target.txt')
+        assert open(join(fs, 'd2', 'abs_link')).read() == 'data'
+        assert os.path.islink(join(fs, 'd2', 'sub', 'nested_link'))
+        assert os.readlink(join(fs, 'd2', 'sub', 'nested_link')) == 'b.txt'
+        assert open(join(fs, 'd2', 'sub', 'nested_link')).read() == 'nested'
+        assert 'rel_link' in os.listdir(join(fs, 'd2'))
+        assert 'nested_link' in os.listdir(join(fs, 'd2', 'sub'))
+        assert [key for key in fs._symlinks if key.startswith(join(fs, 'd1'))] == []
+
+    def test_replace_dir_moves_links(self, fs):
+        """replace() of a directory should move the links under it."""
+        fs.create_file(join(fs, 'd1', 'a.txt'), contents='local')
+        os.symlink('a.txt', join(fs, 'd1', 'link'))
+        os.replace(join(fs, 'd1'), join(fs, 'd2'))
+        assert os.path.islink(join(fs, 'd2', 'link'))
+        assert open(join(fs, 'd2', 'link')).read() == 'local'
+        assert [key for key in fs._symlinks if key.startswith(join(fs, 'd1'))] == []
+
+    def test_rename_file_over_symlink(self, fs):
+        """rename() of a file over a symlink should replace the link."""
+        fs.create_file(join(fs, 'a.txt'), contents='data')
+        fs.create_file(join(fs, 'src.txt'), contents='new')
+        os.symlink(join(fs, 'a.txt'), join(fs, 'dst.txt'))
+        os.rename(join(fs, 'src.txt'), join(fs, 'dst.txt'))
+        assert not os.path.islink(join(fs, 'dst.txt'))
+        assert os.path.isfile(join(fs, 'dst.txt'))
+        assert open(join(fs, 'dst.txt')).read() == 'new'
+        assert not os.path.exists(join(fs, 'src.txt'))
+        # the old link target is untouched
+        assert open(join(fs, 'a.txt')).read() == 'data'
+
+    def test_replace_file_over_symlink(self, fs):
+        """replace() of a file over a symlink should replace the link."""
+        fs.create_file(join(fs, 'a.txt'), contents='data')
+        fs.create_file(join(fs, 'src.txt'), contents='new')
+        os.symlink(join(fs, 'a.txt'), join(fs, 'dst.txt'))
+        os.replace(join(fs, 'src.txt'), join(fs, 'dst.txt'))
+        assert not os.path.islink(join(fs, 'dst.txt'))
+        assert os.path.isfile(join(fs, 'dst.txt'))
+        assert open(join(fs, 'dst.txt')).read() == 'new'
+        # the old link target is untouched
+        assert open(join(fs, 'a.txt')).read() == 'data'
+
+    def test_rename_file_over_dangling_symlink(self, fs):
+        """rename() of a file over a dangling link should replace the link."""
+        fs.create_file(join(fs, 'src.txt'), contents='new')
+        os.symlink(join(fs, 'missing.txt'), join(fs, 'dst.txt'))
+        os.rename(join(fs, 'src.txt'), join(fs, 'dst.txt'))
+        assert not os.path.islink(join(fs, 'dst.txt'))
+        assert open(join(fs, 'dst.txt')).read() == 'new'
+
+    def test_rename_symlink_over_symlink(self, fs):
+        """rename() of a symlink over another symlink should replace the target entry."""
+        fs.create_file(join(fs, 'a.txt'), contents='data')
+        os.symlink(join(fs, 'a.txt'), join(fs, 'src_link'))
+        os.symlink(join(fs, 'missing.txt'), join(fs, 'dst_link'))
+        os.rename(join(fs, 'src_link'), join(fs, 'dst_link'))
+        assert os.path.islink(join(fs, 'dst_link'))
+        assert os.readlink(join(fs, 'dst_link')) == join(fs, 'a.txt')
+        assert not os.path.lexists(join(fs, 'src_link'))
+
+    def test_rename_dir_over_symlink(self, fs):
+        """A folder never replaces a symlink, POSIX says ENOTDIR."""
+        fs.create_file(join(fs, 'srcdir', 'a.txt'), contents='x')
+        os.symlink(join(fs, 'srcdir'), join(fs, 'dst'))
+        with pytest.raises(NotADirectoryError):
+            os.rename(join(fs, 'srcdir'), join(fs, 'dst'))
+        assert os.path.islink(join(fs, 'dst'))
+        assert os.path.isdir(join(fs, 'srcdir'))
+
+    def test_replace_dir_over_symlink(self, fs):
+        """replace() of a folder over a symlink should raise ENOTDIR."""
+        fs.create_file(join(fs, 'srcdir', 'a.txt'), contents='x')
+        os.symlink(join(fs, 'srcdir'), join(fs, 'dst'))
+        with pytest.raises(NotADirectoryError):
+            os.replace(join(fs, 'srcdir'), join(fs, 'dst'))
+        assert os.path.islink(join(fs, 'dst'))
+        assert os.path.isdir(join(fs, 'srcdir'))
+
     def test_listdir_includes_links(self, fs):
         """listdir() should include symlink names."""
         fs.create_file(join(fs, 'a.txt'), contents='data')
@@ -878,6 +1019,33 @@ class TestOsFd:
         fd = os.open(join(fs, 'a.bin'), os.O_WRONLY | os.O_TRUNC)
         os.close(fd)
         assert os.path.getsize(join(fs, 'a.bin')) == 0
+
+    def test_os_open_trunc_updates_mtime(self, fs):
+        """os.open() with O_TRUNC should update mtime of a non-empty file."""
+        fs.create_file(join(fs, 'a.bin'), contents=b'old')
+        os.utime(join(fs, 'a.bin'), (111.0, 222.0))
+        fd = os.open(join(fs, 'a.bin'), os.O_WRONLY | os.O_TRUNC)
+        os.close(fd)
+        assert os.stat(join(fs, 'a.bin')).st_mtime > 222.0
+
+    def test_os_open_trunc_empty_file_keeps_mtime(self, fs):
+        """os.open() with O_TRUNC on an empty file should leave mtime unchanged."""
+        fs.create_file(join(fs, 'a.bin'), contents=b'')
+        os.utime(join(fs, 'a.bin'), (111.0, 222.0))
+        fd = os.open(join(fs, 'a.bin'), os.O_WRONLY | os.O_TRUNC)
+        os.close(fd)
+        assert os.stat(join(fs, 'a.bin')).st_mtime == 222.0
+
+    def test_os_write_updates_mtime(self, fs):
+        """os.write() should update mtime."""
+        fs.create_file(join(fs, 'a.bin'), contents=b'old')
+        os.utime(join(fs, 'a.bin'), (111.0, 222.0))
+        fd = os.open(join(fs, 'a.bin'), os.O_WRONLY)
+        try:
+            os.write(fd, b'new')
+        finally:
+            os.close(fd)
+        assert os.stat(join(fs, 'a.bin')).st_mtime > 222.0
 
     def test_os_write(self, fs):
         """os.write() should write to the fd."""

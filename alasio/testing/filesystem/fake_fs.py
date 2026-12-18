@@ -548,6 +548,8 @@ class FakeFilesystem:
             del self._files[key]
         for key in [key for key in self._dirs if key.startswith(prefix)]:
             del self._dirs[key]
+        for key in [key for key in self._symlinks if key.startswith(prefix)]:
+            del self._symlinks[key]
         del self._dirs[path]
 
     """
@@ -626,7 +628,9 @@ class FakeFilesystem:
                 self._require_parent_dir(file)
                 entry = self.create_file(file, st_mode=0o666)
             else:
-                entry.content = b''
+                if entry.content:
+                    entry.content = b''
+                    entry.mark_modified()
         elif action == 'a':
             if entry is None:
                 self._require_parent_dir(file)
@@ -1085,10 +1089,13 @@ class FakeFilesystem:
         if src in self._files:
             if dst in self._dirs:
                 raise IsADirectoryError(errno.EISDIR, 'Is a directory', dst)
-            if dst in self._files:
+            if dst in self._files or dst in self._symlinks:
                 if not overwrite:
                     raise FileExistsError(errno.EEXIST, 'File exists', dst)
-                del self._files[dst]
+                if dst in self._files:
+                    del self._files[dst]
+                else:
+                    del self._symlinks[dst]
             file = self._files.pop(src)
             file.path = dst
             self._files[dst] = file
@@ -1110,7 +1117,7 @@ class FakeFilesystem:
         if src in self._dirs:
             if src == self.root_dir.path:
                 raise OSError(errno.EBUSY, 'Cannot move the root directory', src)
-            if dst in self._files:
+            if dst in self._files or dst in self._symlinks:
                 raise NotADirectoryError(errno.ENOTDIR, 'Not a directory', dst)
             if dst in self._dirs:
                 if not overwrite:
@@ -1131,6 +1138,10 @@ class FakeFilesystem:
                 new_key = dst + key[len(src):]
                 self._dirs[new_key] = self._dirs.pop(key)
                 self._dirs[new_key].path = new_key
+            for key in [key for key in self._symlinks if key.startswith(prefix)]:
+                new_key = dst + key[len(src):]
+                self._symlinks[new_key] = self._symlinks.pop(key)
+                self._symlinks[new_key].path = new_key
             return
         raise FileNotFoundError(errno.ENOENT, 'No such file or directory', src)
 
@@ -1256,7 +1267,9 @@ class FakeFilesystem:
             if flags & os.O_CREAT and flags & os.O_EXCL:
                 raise FileExistsError(errno.EEXIST, 'File exists', path)
             if flags & os.O_TRUNC:
-                entry.content = b''
+                if entry.content:
+                    entry.content = b''
+                    entry.mark_modified()
         elif path in self._dirs:
             raise IsADirectoryError(errno.EISDIR, 'Is a directory', path)
         else:

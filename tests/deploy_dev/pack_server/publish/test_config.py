@@ -7,6 +7,8 @@ the model of the flow and the model of the run are one file, read by the same
 YamlConfig of the project.
 """
 
+import base64
+
 import msgspec
 import pytest
 from msgspecerror import ErrorType
@@ -66,7 +68,7 @@ class TestPublishModel:
     def test_the_settings_are_per_remote(self):
         """Grace, concurrency and timeout belong to the remote."""
         remote = make_remote()
-        assert remote.Concurrency == 4
+        assert remote.Concurrency == 8
         assert remote.GraceSeconds == 3600
         assert remote.TimeoutSeconds == 120
         assert remote.EnvPrefix == ENV_PREFIX
@@ -127,6 +129,65 @@ class TestPublishModel:
         assert not hasattr(remote, 'ContentCheck')
         assert not hasattr(remote, 'EnvVars')
 
+    def test_the_webdav_readback_defaults(self):
+        """A webdav remote has no direct channel, 8 CDN slots, a 30 s timeout and 1 MiB bound."""
+        remote = WebDavRemote(BaseUrl='https://nas.example/dav/pack')
+        assert remote.DirectBaseUrl == ''
+        assert remote.ReadbackConcurrency == 8
+        assert remote.ReadbackTimeoutSeconds == 30
+        assert remote.ReadbackMaxBytes == 1 << 20
+
+    def test_the_webdav_readback_fields_are_read(self, fs, run_dir):
+        """The direct-link settings round-trip through the config."""
+        write_config(run_dir, make_model({
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack',
+                DirectBaseUrl='https://vip.123pan.cn/test-uid/pack',
+                ReadbackConcurrency=4,
+                ReadbackTimeoutSeconds=45,
+                ReadbackMaxBytes=4096,
+            ),
+        }))
+        config = PackRepoConfig(CONFIG_FILE)
+        remote = config.data.Publish['nas']
+        assert isinstance(remote, WebDavRemote)
+        assert remote.DirectBaseUrl == 'https://vip.123pan.cn/test-uid/pack'
+        assert remote.ReadbackConcurrency == 4
+        assert remote.ReadbackTimeoutSeconds == 45
+        assert remote.ReadbackMaxBytes == 4096
+        assert require_valid(config) is None
+
+    def test_a_negative_webdav_readback_bound_is_refused(self, fs, run_dir):
+        """A negative ReadbackMaxBytes falls back and require_valid() refuses it."""
+        config = write_config(run_dir, make_model({
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack', ReadbackMaxBytes=-1),
+        }))
+        assert config.data.Publish['nas'].ReadbackMaxBytes == 1 << 20
+        with pytest.raises(ConfigError, match='ReadbackMaxBytes'):
+            require_valid(config)
+
+    @pytest.mark.parametrize('value', [0, -1])
+    def test_a_non_positive_webdav_readback_timeout_is_refused(self, fs, run_dir, value):
+        """A non-positive ReadbackTimeoutSeconds falls back and require_valid() refuses it."""
+        config = write_config(run_dir, make_model({
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack',
+                ReadbackTimeoutSeconds=value),
+        }))
+        assert config.data.Publish['nas'].ReadbackTimeoutSeconds == 30
+        with pytest.raises(ConfigError, match='ReadbackTimeoutSeconds'):
+            require_valid(config)
+
+    def test_a_zero_webdav_readback_bound_disables_the_cdn_channel(self, fs, run_dir):
+        """Zero is a usable value: it turns the direct-link channel off."""
+        config = write_config(run_dir, make_model({
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack', ReadbackMaxBytes=0),
+        }))
+        assert config.data.Publish['nas'].ReadbackMaxBytes == 0
+        assert require_valid(config) is None
+
 
 class TestPublishConfig:
     """The Publish group read from the config folder of the run directory."""
@@ -144,7 +205,16 @@ class TestPublishConfig:
             text = f.read()
         assert 'Publish: {}' in text
         assert '# Each key creates one independent mirror with its own settings' in text
+        assert '#     tencent-cos:' in text
         assert "#       Driver: 'cos'" in text
+        assert '#     123pan-webdav:' in text
+        assert "#       Driver: 'webdav'" in text
+        assert "#       BaseUrl: 'https://webdav.123pan.cn/webdav'" in text
+        assert "#       DirectBaseUrl: 'https://vip.123pan.cn/{uid}/pack'" in text
+        assert '#       ReadbackConcurrency: 8' in text
+        assert '#       ReadbackTimeoutSeconds: 30' in text
+        assert '#       ReadbackMaxBytes: 1048576' in text
+        assert "#       EnvPrefix: 'ALASIO_123PAN_WEBDAV'" in text
 
     def test_roundtrip(self, fs, run_dir):
         """A config written from the model reads back with the same values."""
@@ -157,7 +227,7 @@ class TestPublishConfig:
         assert remote.Prefix == REMOTE_PREFIX
         assert remote.EnvPrefix == ENV_PREFIX
         assert remote.GraceSeconds == 3600
-        assert remote.Concurrency == 4
+        assert remote.Concurrency == 8
         assert model.workspace_name == CHANNEL
 
     def test_a_broken_config_is_refused(self, fs, run_dir):
@@ -165,7 +235,7 @@ class TestPublishConfig:
         write_text(run_dir, REPO_TEXT + '    Concurrency: abc\n')
         config = PackRepoConfig(CONFIG_FILE)
         # the reader falls back to the default of the value, and records why
-        assert config.data.Publish[REMOTE].Concurrency == 4
+        assert config.data.Publish[REMOTE].Concurrency == 8
         with pytest.raises(ConfigError, match='Concurrency'):
             require_valid(config)
 
@@ -374,20 +444,241 @@ class TestCreateStore:
         with pytest.raises(ConfigError, match='SECRET_KEY'):
             create_store(REMOTE, make_remote(), CHANNEL)
 
-    def test_the_webdav_driver_is_not_implemented(self):
-        """A webdav remote is accepted by the model, refused before any request."""
-        with pytest.raises(ConfigError, match='webdav'):
-            create_store('nas', WebDavRemote(BaseUrl='https://nas.example/dav'), CHANNEL)
-
     @pytest.mark.trio
     async def test_a_usable_remote_builds_a_store(self):
         """The store of the fake service is bound to the workspace of the config."""
         store = create_store(REMOTE, make_remote(), CHANNEL)
         try:
             assert store.prefix.rstrip('/') == f'{REMOTE_PREFIX}/{CHANNEL}'
+            assert store.concurrency == 8
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    async def test_the_store_carries_the_remote_settings(self):
+        """The driver passes the timeout and concurrency of the remote to the store."""
+        remote = make_remote(TimeoutSeconds=321, Concurrency=6)
+        store = create_store(REMOTE, remote, CHANNEL)
+        try:
+            assert store.prefix.rstrip('/') == f'{REMOTE_PREFIX}/{CHANNEL}'
+            assert store.timeout == 321.0
+            assert store.api.timeout == 321.0
+            timeout = store.api._request_timeout()
+            assert timeout.read == 321.0
+            assert timeout.write == 321.0
+            assert store.concurrency == 6
+            assert store.api._limiter.get_default().total_tokens == 6
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    @pytest.mark.parametrize('value, expected', [(1, 1), (4, 4), (64, 16), (0, 1)])
+    async def test_the_remote_concurrency_configures_the_store_limiter(self, value, expected):
+        """The Concurrency of a remote bounds the requests of its store API."""
+        store = create_store(REMOTE, make_remote(Concurrency=value), CHANNEL)
+        try:
+            assert store.concurrency == expected
+            assert store.api._limiter.get_default().total_tokens == expected
         finally:
             await store.aclose()
 
     def test_the_default_config_of_a_repo_has_nothing_to_publish(self):
         """An empty Publish map is valid: the repo publishes nowhere."""
         assert PackRepoModel().Publish == {}
+
+
+# the environment prefix of the webdav remote of the driver tests
+WEBDAV_ENV = 'ALASIO_TEST_WEBDAV'
+
+
+def make_webdav_remote(**kwargs):
+    """
+    A webdav remote of the tests, pointed at example hosts.
+
+    The store is never called in these tests: the store constructor validates
+    the fields and opens no connection, so the hosts only have to be valid.
+
+    Args:
+        **kwargs: Overrides of the config fields
+
+    Returns:
+        WebDavRemote: The remote
+    """
+    fields = dict(
+        BaseUrl='https://nas.example:5006/dav/pack',
+        DirectBaseUrl='https://vip.123pan.cn/test-uid/pack',
+        EnvPrefix=WEBDAV_ENV,
+    )
+    fields.update(kwargs)
+    return WebDavRemote(**fields)
+
+
+class TestWebDavDriver:
+    """The webdav driver, from a configured remote to a Pan123WebDavStore."""
+
+    @pytest.fixture(autouse=True)
+    def credentials(self, monkeypatch):
+        """The USERNAME / PASSWORD of the remote of the tests."""
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', 'webdav-user')
+        monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', 'webdav-pass')
+
+    def test_an_empty_base_url_is_refused(self):
+        """A remote without a BaseUrl has no collection to publish to."""
+        with pytest.raises(ConfigError, match='BaseUrl'):
+            create_store('nas', make_webdav_remote(BaseUrl=''), CHANNEL)
+
+    @pytest.mark.parametrize('base_url', [
+        'ftp://nas.example/dav',
+        'https://nas.example/dav?x=1',
+        'https://nas.example/dav#frag',
+        'https://user:pass@nas.example/dav',
+    ])
+    def test_an_unusable_base_url_is_refused(self, base_url):
+        """A BaseUrl that is not a plain http(s) collection is refused by name."""
+        with pytest.raises(ConfigError, match='BaseUrl'):
+            create_store('nas', make_webdav_remote(BaseUrl=base_url), CHANNEL)
+
+    @pytest.mark.parametrize('direct_base_url', [
+        'ftp://vip.example/pack',
+        'https://vip.example/pack?x=1',
+        'https://vip.example/pack#frag',
+        'https://user:pass@vip.example/pack',
+    ])
+    def test_an_unusable_direct_base_url_is_refused(self, direct_base_url):
+        """A DirectBaseUrl is checked with the same rules as BaseUrl."""
+        with pytest.raises(ConfigError, match='DirectBaseUrl'):
+            create_store(
+                'nas', make_webdav_remote(DirectBaseUrl=direct_base_url), CHANNEL)
+
+    def test_the_direct_base_url_is_checked_even_when_readback_is_off(self):
+        """A broken DirectBaseUrl is refused even with ReadbackMaxBytes 0."""
+        with pytest.raises(ConfigError, match='DirectBaseUrl'):
+            create_store(
+                'nas',
+                make_webdav_remote(
+                    DirectBaseUrl='ftp://vip.example/pack', ReadbackMaxBytes=0),
+                CHANNEL)
+
+    @pytest.mark.parametrize('value', [-1, True, 'many'])
+    def test_an_unusable_readback_bound_is_refused(self, value):
+        """An unusable ReadbackMaxBytes is refused by the store as a ConfigError."""
+        with pytest.raises(ConfigError, match='readback_max_bytes'):
+            create_store(
+                'nas', make_webdav_remote(ReadbackMaxBytes=value), CHANNEL)
+
+    @pytest.mark.parametrize('value', [0, -1, 'soon'])
+    def test_an_unusable_readback_timeout_is_refused(self, value):
+        """An unusable ReadbackTimeoutSeconds is refused by the store as a ConfigError."""
+        with pytest.raises(ConfigError, match='timeout'):
+            create_store(
+                'nas', make_webdav_remote(ReadbackTimeoutSeconds=value), CHANNEL)
+
+    def test_missing_credentials_name_the_variable(self, monkeypatch):
+        """A missing credential names the variable of the remote prefix."""
+        remote = make_webdav_remote()
+        monkeypatch.delenv(f'{WEBDAV_ENV}_USERNAME')
+        with pytest.raises(ConfigError, match=f'{WEBDAV_ENV}_USERNAME'):
+            create_store('nas', remote, CHANNEL)
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', 'webdav-user')
+        monkeypatch.delenv(f'{WEBDAV_ENV}_PASSWORD')
+        with pytest.raises(ConfigError, match=f'{WEBDAV_ENV}_PASSWORD'):
+            create_store('nas', remote, CHANNEL)
+
+    def test_a_username_with_a_colon_is_refused(self, monkeypatch):
+        """A Basic username cannot carry ':': the service cannot split it."""
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', 'bad:name')
+        with pytest.raises(ConfigError, match='USERNAME') as caught:
+            create_store('nas', make_webdav_remote(), CHANNEL)
+        assert 'bad:name' not in str(caught.value)
+
+    @pytest.mark.trio
+    async def test_the_default_env_prefix_is_alasio_123pan_webdav(self, monkeypatch):
+        """A remote without EnvPrefix reads ALASIO_123PAN_WEBDAV_USERNAME / _PASSWORD."""
+        monkeypatch.setenv('ALASIO_123PAN_WEBDAV_USERNAME', 'default-user')
+        monkeypatch.setenv('ALASIO_123PAN_WEBDAV_PASSWORD', 'default-pass')
+        remote = make_webdav_remote(EnvPrefix='')
+        store = create_store('nas', remote, CHANNEL)
+        expected = base64.b64encode(b'default-user:default-pass').decode('ascii')
+        try:
+            assert store.api._authorization == f'Basic {expected}'
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    async def test_the_store_carries_the_remote_settings(self):
+        """The driver passes every remote field to the store of the workspace."""
+        remote = make_webdav_remote(
+            ReadbackMaxBytes=4096, TimeoutSeconds=321, Concurrency=6,
+            ReadbackConcurrency=4, ReadbackTimeoutSeconds=77)
+        store = create_store('nas', remote, CHANNEL)
+        expected = base64.b64encode(b'webdav-user:webdav-pass').decode('ascii')
+        try:
+            assert store.base_url == 'https://nas.example:5006/dav/pack'
+            assert store.prefix == f'{CHANNEL}/'
+            assert store.timeout == 321.0
+            assert store.concurrency['default'] == 6
+            assert store.api._limiter.get_default().total_tokens == 6
+            assert store.readback_max_bytes == 4096
+            assert store.cdn_api is not None
+            assert store.cdn_api.base_url == 'https://vip.123pan.cn/test-uid/pack'
+            assert store.cdn_api.default_concurrency == 4
+            assert store.cdn_api._limiter.get_default().total_tokens == 4
+            assert store.cdn_api.timeout == 77.0
+            assert store.api._authorization == f'Basic {expected}'
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    @pytest.mark.parametrize('kwargs', [
+        {'DirectBaseUrl': ''},
+        {'DirectBaseUrl': None},
+        {'ReadbackMaxBytes': 0},
+    ])
+    async def test_the_direct_channel_can_be_disabled(self, kwargs):
+        """An empty DirectBaseUrl or a zero bound leaves the CDN API unbuilt."""
+        store = create_store('nas', make_webdav_remote(**kwargs), CHANNEL)
+        try:
+            assert store.cdn_api is None
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    @pytest.mark.parametrize('value, expected', [(1, 1), (4, 4), (64, 16), (0, 1)])
+    async def test_the_remote_concurrency_configures_the_store_limiter(self, value, expected):
+        """The Concurrency of a remote bounds the requests of the webdav store."""
+        store = create_store('nas', make_webdav_remote(Concurrency=value), CHANNEL)
+        try:
+            assert store.concurrency['default'] == expected
+            assert store.api._limiter.get_default().total_tokens == expected
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    @pytest.mark.parametrize('value, expected', [(1, 1), (4, 4), (64, 16), (0, 1), (-3, 1)])
+    async def test_the_readback_concurrency_configures_only_the_cdn_limiter(self, value, expected):
+        """ReadbackConcurrency is independent of the origin Concurrency of the remote."""
+        store = create_store(
+            'nas', make_webdav_remote(Concurrency=2, ReadbackConcurrency=value), CHANNEL)
+        try:
+            assert store.concurrency['default'] == 2
+            assert store.api._limiter.get_default().total_tokens == 2
+            assert store.cdn_api.default_concurrency == expected
+            assert store.cdn_api._limiter.get_default().total_tokens == expected
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    async def test_the_concurrency_argument_overrides_the_remote(self):
+        """The concurrency of the run overrides Concurrency but keeps ReadbackConcurrency."""
+        store = create_store(
+            'nas', make_webdav_remote(Concurrency=6, ReadbackConcurrency=5), CHANNEL, concurrency=2)
+        try:
+            assert store.concurrency['default'] == 2
+            assert store.cdn_api.default_concurrency == 5
+        finally:
+            await store.aclose()
+
+    def test_an_unusable_workspace_name_is_refused(self):
+        """The workspace is the prefix of the store and must be one component."""
+        with pytest.raises(ConfigError, match='workspace'):
+            create_store('nas', make_webdav_remote(), 'Author_Repo/master')

@@ -16,33 +16,39 @@ export type FilterOrderItem = string;
  * The datatypes that share the ordered transfer editor, they differ in what an
  * item is:
  *
- * - filter-order:      one level, an item is bought once
- * - filter-order-item: two levels, the primary item is the identity
- * - filter-order-pair: two levels, the whole "item-option" is the identity
+ * - filter-order:        one level, an item is bought once
+ * - filter-order-select: two levels, the primary item is the identity
+ * - filter-order-pair:   two levels, the whole "item-option" is the identity
+ * - filter-order-group:  the option itself, grouped for display, unique across groups
  *
  * dt="filter-regex" uses the single column editor of its own (see
  * FilterRegexEditor.svelte), it is not part of this union.
  */
-export type FilterOrderDt = "filter-order" | "filter-order-item" | "filter-order-pair";
+export type FilterOrderDt = "filter-order" | "filter-order-select" | "filter-order-pair" | "filter-order-group";
 
 /** True when the value is written as two levels, "item-option" */
 export function isTwoLevel(dt: string | undefined): boolean {
-  return dt === "filter-order-item" || dt === "filter-order-pair";
+  return dt === "filter-order-select" || dt === "filter-order-pair";
 }
 
 /** True when a row carries an editable secondary option, so the identity is its primary item */
 export function hasSecondary(dt: string | undefined): boolean {
-  return dt === "filter-order-item";
+  return dt === "filter-order-select";
 }
 
-/** True when the unused column is grouped by the primary item, the identity is the whole pair */
+/** True when the unused column is grouped by the primary item */
 export function isGrouped(dt: string | undefined): boolean {
-  return dt === "filter-order-pair";
+  return dt === "filter-order-pair" || dt === "filter-order-group";
+}
+
+/** True when the value holds the option itself, unique across groups, not the "item-option" pair */
+export function isOptionGroup(dt: string | undefined): boolean {
+  return dt === "filter-order-group";
 }
 
 /** True when the value may hold optionCommand, entries that carry no item at all */
 export function hasTokens(dt: string | undefined): boolean {
-  return dt === "filter-order-pair";
+  return dt === "filter-order-pair" || dt === "filter-order-group";
 }
 
 /** True when an item is decoded by "pattern" into one value per level */
@@ -101,9 +107,10 @@ export function composeOption(primary: string, secondary: string | null | undefi
 /**
  * The legal items of a filter-order value: every primary item of "option",
  * expanded with its own secondary options when the datatype is two level.
- * Mirrors expand_filter_order_items() of the backend, so a row the dialog
- * creates is exactly what the generated literal accepts. The optionCommand of a
- * filter-order-pair are legal items too: they are stored as themselves, so a
+ * Mirrors expand_filter_order_items() / expand_filter_order_group_items() of
+ * the backend, so a row the dialog creates is exactly what the generated
+ * literal accepts. The optionCommand of a filter-order-pair or
+ * filter-order-group are legal items too: they are stored as themselves, so a
  * value holding "shortest" is not an invalid item.
  *
  * @param option Primary items of the arg
@@ -119,12 +126,17 @@ export function validItems(
   optionCommand: readonly any[] | null | undefined,
 ): Set<string> {
   const twoLevel = isTwoLevel(dt);
+  const optionGroup = isOptionGroup(dt);
   const out = new Set<string>();
   for (const item of option ?? []) {
     const primary = String(item);
-    const secondaries = twoLevel ? optionDict?.[primary] : null;
+    const secondaries = twoLevel || optionGroup ? optionDict?.[primary] : null;
     if (secondaries && secondaries.length > 0) {
-      for (const secondary of secondaries) out.add(composeOption(primary, String(secondary)));
+      for (const secondary of secondaries) {
+        // A filter-order-group stores the option itself, the other two level
+        // datatypes store the composite "item-option"
+        out.add(optionGroup ? String(secondary) : composeOption(primary, String(secondary)));
+      }
     } else {
       out.add(primary);
     }

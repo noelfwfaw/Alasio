@@ -85,6 +85,16 @@ Publish:
     Region: ap-guangzhou
 """
 
+# a Publish group with a typo the reader cannot hold: the whole map falls back
+# to empty and the error is recorded, require_valid() is what refuses the file
+BROKEN_REMOTES = """\
+Publish:
+  cos-main:
+    Driver: cosx
+    Bucket: alasio-1250000000
+    Region: ap-guangzhou
+"""
+
 # committer time of the mock commits of the whole-flow test, 2020-09-13 12:26:40
 COMMIT_TIME = 1600000000
 
@@ -212,8 +222,8 @@ def stub_generate(monkeypatch, calls):
         list: The same record
     """
 
-    def fake(config):
-        calls.append(('generate', config))
+    def fake(self):
+        calls.append(('generate', self.config))
         workspace = env.PROJECT_ROOT.joinpath('pack').joinpath(CHANNEL)
         write_barrier(workspace)
 
@@ -222,12 +232,12 @@ def stub_generate(monkeypatch, calls):
             latest=RepoLatest(workspace.joinpath(LATEST_FILE)),
         )
 
-    def plan(config):
-        calls.append(('plan', config))
+    def plan(self):
+        calls.append(('plan', self.config))
         return [], []
 
-    monkeypatch.setattr(git_run, '_generate', fake)
-    monkeypatch.setattr(git_run, '_plan', plan)
+    monkeypatch.setattr(GitOverCdnRun, '_generate', fake)
+    monkeypatch.setattr(GitOverCdnRun, '_plan', plan)
     return calls
 
 
@@ -253,7 +263,7 @@ class TestRunConfig:
         calls = stub_generate(monkeypatch, [])
         config = read_config(run_dir)
 
-        assert run(GitOverCdnRun().run_config(config)) == INFO
+        assert run(GitOverCdnRun(config).run_config()) == INFO
         assert calls == [('generate', config)]
         assert fake_run[0].remotes == {}
         assert fake_run[0].dry_runs == [False]
@@ -264,8 +274,8 @@ class TestRunConfig:
         calls = stub_generate(monkeypatch, [])
         config = read_config(run_dir)
         with logger.mock_capture_writer() as capture:
-            result = run(GitOverCdnRun().run_config(
-                config, steps=RunSteps(dry_run=STEP_UPLOAD)))
+            result = run(GitOverCdnRun(config).run_config(
+                steps=RunSteps(dry_run=STEP_UPLOAD)))
         assert result is None
         assert calls == []
         assert fake_run == []
@@ -283,6 +293,28 @@ WARNING | Config "{config.file}": the workspace holds no barrier, the upload is 
             read_config(run_dir)
         assert calls == []
 
+    @pytest.mark.parametrize('steps', [
+        None,
+        RunSteps(action=STEP_UPLOAD),
+        RunSteps(dry_run=STEP_UPLOAD),
+    ])
+    def test_a_value_that_fell_back_is_refused(self, fs, run_dir, monkeypatch, fake_run, steps):
+        """A typo in the file stops the run before the generation or the upload.
+
+        The model falls back to an empty Publish for a bad Driver and records the
+        error; the run must not generate and report success for publishing
+        nowhere, so require_valid() refuses the file first.
+        """
+        write_config(run_dir, config_content(BROKEN_REMOTES))
+        calls = stub_generate(monkeypatch, [])
+        config = read_config(run_dir)
+        assert config.data.Publish == {}
+        with pytest.raises(ConfigError, match='Driver'):
+            run(GitOverCdnRun(config).run_config(steps=steps))
+        assert calls == []
+        assert fake_run == []
+        assert not os.path.exists(str(workspace_of()))
+
     def test_the_folder_is_not_listed_here(self):
         """The entry of the run directory lists the config folder; the run takes one config."""
         assert not hasattr(GitOverCdnRun, 'iter_config')
@@ -293,16 +325,17 @@ class TestTheClone:
     """The clone is built from the config reader, whose file names its folder."""
 
     def test_the_config_reader_reaches_the_clone(self, run_dir, monkeypatch):
-        """The generation hands the reader to the clone of its repo, and so does the plan."""
+        """The generation hands the reader to the clone of its repo, once per run."""
         write_config(run_dir, config_content())
         seen = []
+        repo = object()
 
         class FakePackRepo:
             def __init__(self, config):
                 seen.append(config)
 
             def run(self):
-                return None
+                return repo
 
         class FakeRepo:
             def __init__(self, repo, config):
@@ -320,9 +353,43 @@ class TestTheClone:
         monkeypatch.setattr(git_run, 'PackRepo', FakePackRepo)
         monkeypatch.setattr(git_run, 'Repo', FakeRepo)
         config = read_config(run_dir)
-        git_run._generate(config)
-        git_run._plan(config)
-        assert seen == [config, config]
+        runner = GitOverCdnRun(config)
+        runner._generate()
+        runner._plan()
+        assert seen == [config]
+        assert runner.repo is repo
+
+    def test_the_repo_cache_is_used_when_set(self, run_dir, monkeypatch):
+        """A repo set on the run, the way CI sets its checkout, skips the clone."""
+        write_config(run_dir, config_content())
+        repo = object()
+        seen = []
+
+        class FakePackRepo:
+            def __init__(self, config):
+                raise AssertionError('PackRepo must not be built when repo is set')
+
+        class FakeRepo:
+            def __init__(self, repo, config):
+                seen.append(repo)
+
+            def run(self):
+                pass
+
+            def plan(self):
+                return [], []
+
+            def commit(self):
+                pass
+
+        monkeypatch.setattr(git_run, 'PackRepo', FakePackRepo)
+        monkeypatch.setattr(git_run, 'Repo', FakeRepo)
+        config = read_config(run_dir)
+        runner = GitOverCdnRun(config)
+        runner.repo = repo
+        runner._generate()
+        runner._plan()
+        assert seen == [repo, repo]
 
 
 def model_of():
@@ -367,17 +434,17 @@ def real_generation(monkeypatch):
         monkeypatch (pytest.MonkeyPatch): The fixture of the test
     """
 
-    def generate(config):
-        gen = Repo(make_mock_repo(), config.data, tool=FixedTool(*make_pair()))
+    def generate(self):
+        gen = Repo(make_mock_repo(), self.config.data, tool=FixedTool(*make_pair()))
         gen.run()
         gen.commit()
         return gen
 
-    def plan(config):
-        return Repo(make_mock_repo(), config.data, tool=FixedTool(*make_pair())).plan()
+    def plan(self):
+        return Repo(make_mock_repo(), self.config.data, tool=FixedTool(*make_pair())).plan()
 
-    monkeypatch.setattr(git_run, '_generate', generate)
-    monkeypatch.setattr(git_run, '_plan', plan)
+    monkeypatch.setattr(GitOverCdnRun, '_generate', generate)
+    monkeypatch.setattr(GitOverCdnRun, '_plan', plan)
 
 
 def generate_workspace(config):
@@ -413,7 +480,7 @@ INFO | GENERATE
 ------------------------------------------- UPDATE PACKS -------------------------------------------
 INFO | UPDATE PACKS
 INFO | Generating update packs of "{CHANNEL}": 1 versions, latest=c1
-INFO |   BUILD 1/1          c1/c0.zip
+INFO |   BUILD    1/1              c1/c0.zip
 INFO | Writing update pack: c0 -> c1, "{workspace}/c1/c0.zip"
 INFO | Update packs of "{CHANNEL}" generated: 1 versions, 0 kept, 1 built, latest=c1
 ------------------------------------------ RELEASE EXPORT ------------------------------------------
@@ -459,7 +526,7 @@ INFO | Config "{config.file}": the generation is planned, nothing is written
 ------------------------------------------- UPDATE PACKS -------------------------------------------
 INFO | UPDATE PACKS
 INFO | Plan of update packs for "{CHANNEL}": 1 versions, latest=c1
-INFO |   BUILD 1/1          c1/c0.zip
+INFO |   BUILD    1/1              c1/c0.zip
 INFO | Plan of update packs for "{CHANNEL}": 0 kept, 1 to build
 ------------------------------------------ RELEASE EXPORT ------------------------------------------
 INFO | RELEASE EXPORT
@@ -467,10 +534,10 @@ INFO | Would export the working tree of c1 to "{workspace}/.repo": 0 files
 INFO | The version has no config/deploy.template.yaml, no deploy config is exported
 --------------------------------------------- RECORDS ----------------------------------------------
 INFO | RECORDS
-INFO |   WOULD WRITE 1/4          c1/info.json
-INFO |   WOULD WRITE 2/4          .manifest.json  local
-INFO |   WOULD WRITE 3/4          manifest.json
-INFO |   WOULD WRITE 4/4          latest.json  barrier
+INFO |   WOULD WRITE    1/4              c1/info.json
+INFO |   WOULD WRITE    2/4              .manifest.json  local
+INFO |   WOULD WRITE    3/4              manifest.json
+INFO |   WOULD WRITE    4/4              latest.json  barrier
 ------------------------------------------- STALE FILES --------------------------------------------
 INFO | STALE FILES
 INFO | Plan of stale files for "{CHANNEL}": nothing to remove
@@ -489,11 +556,33 @@ def upload_log():
 INFO | UPLOAD
 ---------------------- PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN ----------------------
 INFO | PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN
-INFO |   PUT 1/4  341.00B c1/c0.zip
-INFO |   PUT 2/4  114.00B c1/info.json
+INFO |   LIST    1/1              {CHANNEL}
+INFO |   PUT     1/4      341.00B c1/c0.zip
+INFO |   PUT     2/4      114.00B c1/info.json
 INFO | [cos-main] {CHANNEL}: version=c1 4 to upload (747.00B), 0 unchanged, 0 to retire (0.00B)
-INFO |   PUT 3/4   44.00B latest.json  barrier
-INFO |   PUT 4/4  248.00B manifest.json  manifest
+INFO |   PUT     3/4       44.00B latest.json  barrier
+INFO |   PUT     4/4      248.00B manifest.json  manifest
+"""
+
+
+def upload_plan_log():
+    """
+    The log of one planned publication: the same entries, nothing written.
+
+    Returns:
+        str: The log, one WOULD PUT line per key the mirror would receive
+    """
+    return f"""\
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+---------------------- PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN ----------------------
+INFO | PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN
+INFO |   LIST    1/1              {CHANNEL}
+INFO |   WOULD PUT    1/4      341.00B c1/c0.zip
+INFO |   WOULD PUT    2/4      114.00B c1/info.json
+INFO | [cos-main] {CHANNEL}: version=c1 4 to upload (747.00B), 0 unchanged, 0 to retire (0.00B)
+INFO |   WOULD PUT    3/4       44.00B latest.json  barrier
+INFO |   WOULD PUT    4/4      248.00B manifest.json  manifest
 """
 
 
@@ -513,7 +602,7 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
-            result = await GitOverCdnRun(client=credentials_env.client()).run_config(config)
+            result = await GitOverCdnRun(config, client=credentials_env.client()).run_config()
         assert capture.concat() == generation_log(config, workspace_of()) + upload_log()
         assert result == LatestInfo(commit='c1', time='2020-09-13 12:26:30')
 
@@ -524,8 +613,8 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
-            result = await GitOverCdnRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(action=STEP_GENERATE))
+            result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(action=STEP_GENERATE))
         assert capture.concat() == (
             generation_log(config, workspace_of())
             + f'INFO | Config "{config.file}": the upload is skipped\n')
@@ -540,8 +629,8 @@ class TestTheFiveRuns:
         await trio.to_thread.run_sync(generate_workspace, config)
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
-            result = await GitOverCdnRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(action=STEP_UPLOAD))
+            result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD))
         assert capture.concat() == (
             f'INFO | Config "{config.file}": the generation is skipped\n' + upload_log())
         assert result.commit == 'c1'
@@ -553,8 +642,8 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
-            result = await GitOverCdnRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(dry_run=STEP_GENERATE))
+            result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(dry_run=STEP_GENERATE))
         assert capture.concat() == (
             generation_plan_log(config, workspace_of())
             + f'INFO | Config "{config.file}": the upload is skipped\n')
@@ -569,11 +658,11 @@ class TestTheFiveRuns:
         await trio.to_thread.run_sync(generate_workspace, config)
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
-            result = await GitOverCdnRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(dry_run=STEP_UPLOAD))
+            result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(dry_run=STEP_UPLOAD))
         assert capture.concat() == (
             f'INFO | Config "{config.file}": the generation is skipped\n'
             f'INFO | Config "{config.file}": the upload is planned, nothing is written\n'
-            + upload_log())
+            + upload_plan_log())
         assert result.commit == 'c1'
         assert credentials_env.objects == {}

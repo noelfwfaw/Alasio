@@ -15,7 +15,7 @@ from alasio.deploy_dev.pack_server import model
 from alasio.deploy_dev.pack_server.gate import RunDirError, check_run_dir
 from alasio.deploy_dev.pack_server.model import (
     STEP_GENERATE, STEP_UPLOAD, STEPS, ConfigError, EnvConfig, LookbackConfig, PackRepoConfig, PackRepoModel,
-    RepoConfig, RunSteps
+    RepoConfig, RunSteps, require_formatted, require_valid
 )
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import ANY_KEY, build_help_map
@@ -89,6 +89,49 @@ def iter_help_line(help_map=None):
         if help_text is None or ANY_KEY in path:
             continue
         yield from ([help_text] if isinstance(help_text, str) else help_text)
+
+
+class TestRequireFormatted:
+    """A config read from source must be the formatted output of its model."""
+
+    SOURCE = b"""\
+Type: pack
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+"""
+
+    def test_a_formatted_source_passes(self):
+        """The formatted text of the model is accepted as it is."""
+        config = PackRepoConfig.from_source(self.SOURCE, '.github/packconfig.yml')
+        source = config.formatted_text().encode('utf-8')
+        formatted = PackRepoConfig.from_source(source, '.github/packconfig.yml')
+        assert require_formatted(formatted) is None
+
+    def test_a_different_source_is_refused(self):
+        """A source that differs from the formatted output names the update command."""
+        config = PackRepoConfig.from_source(self.SOURCE, '.github/packconfig.yml')
+        with pytest.raises(ConfigError) as e:
+            require_formatted(config)
+        message = str(e.value)
+        assert 'not the formatted output of the current model' in message
+        assert 'python -m alasio.deploy_dev.example.update .github/packconfig.yml' in message
+
+    def test_a_crlf_source_passes(self):
+        """The line endings of a checkout do not refuse an otherwise current file."""
+        text = PackRepoConfig.from_source(self.SOURCE, 'pack.yaml').formatted_text()
+        source = text.replace('\n', '\r\n').encode('utf-8')
+        config = PackRepoConfig.from_source(source, 'pack.yaml')
+        assert require_formatted(config) is None
+
+    def test_a_file_config_is_refused(self, fs, run_dir):
+        """The check needs the source; a config read from a file has none."""
+        fs.create_file(config_file(run_dir), contents=self.SOURCE)
+        config = PackRepoConfig(FILE)
+        with pytest.raises(ConfigError, match='not read from source'):
+            require_formatted(config)
 
 
 class TestLookbackConfig:
@@ -257,8 +300,8 @@ Lookback:
         assert config.data.Lookback.Parent == 'parent-0'
         assert config.data.Lookback.AdditionalCommit == ['4f3a8b2c1d5e6f708192a3b4c5d6e7f8091a2b3c']
 
-    def test_stale_python_deps_is_ignored(self, fs, run_dir):
-        """A PythonDeps group of a config of an earlier version is ignored, no fallback error."""
+    def test_stale_python_deps_is_refused(self, fs, run_dir):
+        """A group of an earlier version is an unknown field, not a silent drop."""
         fs.create_file(config_file(run_dir), contents="""\
 Repo:
   Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
@@ -270,10 +313,79 @@ PythonDeps:
     - requirements.txt
   PypiMirror: https://mirrors.aliyun.com/pypi/simple
 """)
-        config = PackRepoConfig(FILE)
-        assert config.errors == []
+        with logger.mock_capture_writer():
+            config = PackRepoConfig(FILE)
+        assert len(config.errors) == 1
+        error, = config.errors
+        assert error.type is ErrorType.UNKNOWN_FIELD
+        assert error.loc == ('PythonDeps',)
         # the dependency file and the mirrors are declared by the mod entry
         assert not hasattr(config.data, 'PythonDeps')
+        with pytest.raises(ConfigError, match='PythonDeps'):
+            require_valid(config)
+
+    def test_a_typo_of_a_section_is_refused(self):
+        """A typo of a top-level key is refused instead of publishing nowhere."""
+        content = """\
+Type: pack
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+Publishh:
+  cos-main:
+    Driver: cos
+    Bucket: alasio-1250000000
+    Region: ap-guangzhou
+"""
+        config = PackRepoConfig.from_source(content.encode(), '.github/packconfig.yml')
+        assert config.data.Publish == {}
+        assert len(config.errors) == 1
+        error, = config.errors
+        assert error.type is ErrorType.UNKNOWN_FIELD
+        assert error.loc == ('Publishh',)
+        with pytest.raises(ConfigError, match='Publishh'):
+            require_valid(config)
+
+    def test_a_typo_of_a_lookback_key_is_refused(self, fs, run_dir):
+        """A typo of a key of Lookback is refused instead of silently dropping the branches."""
+        fs.create_file(config_file(run_dir), contents="""\
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+Lookback:
+  LookbackBranchh:
+    - dev
+""")
+        with logger.mock_capture_writer():
+            config = PackRepoConfig(FILE)
+        assert config.data.Lookback.LookbackBranch == []
+        error, = config.errors
+        assert error.type is ErrorType.UNKNOWN_FIELD
+        assert error.loc == ('Lookback', 'LookbackBranchh')
+        with pytest.raises(ConfigError, match='LookbackBranchh'):
+            require_valid(config)
+
+    def test_a_typo_of_a_repo_key_is_refused(self, fs, run_dir):
+        """A typo of a key of Repo is refused instead of packing another branch."""
+        fs.create_file(config_file(run_dir), contents="""\
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branchh: dev
+""")
+        with logger.mock_capture_writer():
+            config = PackRepoConfig(FILE)
+        assert config.data.Repo.Branch == 'master'
+        error, = config.errors
+        assert error.type is ErrorType.UNKNOWN_FIELD
+        assert error.loc == ('Repo', 'Branchh')
+        with pytest.raises(ConfigError, match='Branchh'):
+            require_valid(config)
 
     def test_read_invalid_parent_rule(self, fs, run_dir):
         """A parent rule that is not one of the model values falls back to the default."""
@@ -380,9 +492,9 @@ Publish:
   cos-main:
     # Driver selects the variant of this entry
     Driver: cos
-    # Concurrent transfers in flight to this remote, 1 to 8
-    # Past 8 the queue only moves into the connection pool, the uplink is the limit
-    Concurrency: 4
+    # Concurrent transfers in flight to the origin of this remote, 1 to 16
+    # Past 16 the queue only moves into the connection pool, the uplink is the limit
+    Concurrency: 8
     # Retire grace of this remote in seconds
     # A generation the mirror no longer serves is kept for this long after the
     # generation replacing it was published, so a client that read the old
@@ -391,8 +503,9 @@ Publish:
     # Must be positive: 0 would delete a generation a client may still be reading
     GraceSeconds: 3600
     # Environment variable prefix of the credentials of this remote
-    # '' for the default prefix of the driver: ALASIO_COS for 'cos'
+    # '' for the default prefix of the driver: ALASIO_COS for 'cos', ALASIO_123PAN_WEBDAV for 'webdav'
     # 'ALASIO_COS_BACKUP' -> ALASIO_COS_BACKUP_SECRET_ID / _SECRET_KEY
+    # 'ALASIO_123PAN_WEBDAV' -> ALASIO_123PAN_WEBDAV_USERNAME / _PASSWORD
     EnvPrefix: ''
     # Read/write timeout of one request
     # A 100 MB pack on a 10 Mbit/s uplink takes about 80 s
@@ -411,9 +524,9 @@ Publish:
   nas:
     # Driver selects the variant of this entry
     Driver: webdav
-    # Concurrent transfers in flight to this remote, 1 to 8
-    # Past 8 the queue only moves into the connection pool, the uplink is the limit
-    Concurrency: 4
+    # Concurrent transfers in flight to the origin of this remote, 1 to 16
+    # Past 16 the queue only moves into the connection pool, the uplink is the limit
+    Concurrency: 8
     # Retire grace of this remote in seconds
     # A generation the mirror no longer serves is kept for this long after the
     # generation replacing it was published, so a client that read the old
@@ -422,8 +535,9 @@ Publish:
     # Must be positive: 0 would delete a generation a client may still be reading
     GraceSeconds: 3600
     # Environment variable prefix of the credentials of this remote
-    # '' for the default prefix of the driver: ALASIO_COS for 'cos'
+    # '' for the default prefix of the driver: ALASIO_COS for 'cos', ALASIO_123PAN_WEBDAV for 'webdav'
     # 'ALASIO_COS_BACKUP' -> ALASIO_COS_BACKUP_SECRET_ID / _SECRET_KEY
+    # 'ALASIO_123PAN_WEBDAV' -> ALASIO_123PAN_WEBDAV_USERNAME / _PASSWORD
     EnvPrefix: ''
     # Read/write timeout of one request
     # A 100 MB pack on a 10 Mbit/s uplink takes about 80 s
@@ -431,11 +545,27 @@ Publish:
     # URL of the collection that holds the workspaces, no trailing slash
     # The object URL is {BaseUrl}/{workspace}/{relative path}
     # The origin, never a CDN domain: the publication lists and writes the origin
-    # Example: 'https://nas.example:5006/dav/pack'
+    # Example: 'https://webdav.123pan.cn/webdav'
     BaseUrl: https://nas.example/dav/pack
-    # Verify the TLS certificate of the server
-    # false only for a self-signed host in a network you trust
-    VerifyTls: true
+    # Direct-link base url of the public readback channel, no trailing slash
+    # Example: 'https://vip.123pan.cn/{uid}/pack'
+    # Optional: '' disables CDN readback: every object is proven through the server digest
+    # The publication still works without it, just slower (no readback channel)
+    # Must include the uid and the extra pack/ collection below BaseUrl
+    # Must be http(s) and carry no query, fragment or credentials
+    DirectBaseUrl: ''
+    # Concurrent direct-link readbacks in flight to the CDN, 1 to 16
+    # Separate from Concurrency: the CDN is another host with its own budget
+    # Only used when DirectBaseUrl enables the direct-link channel
+    ReadbackConcurrency: 8
+    # Read/write timeout of one direct-link readback in seconds
+    # Separate from TimeoutSeconds, which covers one WebDAV request
+    # Only used when DirectBaseUrl enables the direct-link channel
+    ReadbackTimeoutSeconds: 30
+    # Maximum bytes read back per file through the direct link; 0 disables it
+    # It is only the upper bound of the readback channel, not a static split:
+    # WebDAV proves the largest pending objects and CDN the smallest ones
+    ReadbackMaxBytes: 1048576
 '''
 
     def test_invalid_value_falls_back(self, fs, run_dir):

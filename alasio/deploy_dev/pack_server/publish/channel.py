@@ -24,12 +24,13 @@ A client that reads the manifest therefore finds a complete generation, and the
 retire step runs only once the whole generation landed: a mirror that fails
 before step 3 keeps serving the previous generation, which is complete.
 
-What proves a file is what the mirror reports about the stored object: the MD5
-of the content as its ETag, or a checksum a HEAD reports. Nothing is ever
-downloaded to find out whether it is the right file, and a store that can prove
-neither is refused rather than published to.
+What proves a file is the MD5 of the content the mirror reports about the
+stored object: an ObjectInfo that carries it is compared directly, and a store
+whose answer carries none is asked to verify() the stored object. Nothing is
+ever downloaded to find out whether it is the right file, and a store that
+cannot prove it is refused rather than published to.
 
-Every request carries a numbered line, `PUT 3/12 wheel/x.whl 1.18MB`, so a long
+Every request carries a numbered line, `PUT     3/12      1.18MB wheel/x.whl`, so a long
 run reads as a progress report instead of a silence that ends in a summary.
 """
 
@@ -49,11 +50,10 @@ from alasio.deploy_dev.pack_server import progress
 from alasio.deploy_dev.pack_server.manifest import Manifest
 from alasio.deploy_dev.pack_server.model import ConfigError
 from alasio.deploy_dev.pack_server.publish.common import (
-    MANIFEST_KEY, MAX_CONCURRENCY, MD5_HEX, IncompleteStore, PublishError, SkipChannel, content_type, find_skip,
-    first_failure, require_capabilities
+    MANIFEST_KEY, MAX_CONCURRENCY, PublishError, SkipChannel, content_type, find_skip, first_failure
 )
 from alasio.deploy_dev.pack_server.publish.retire import DeletePlan, SkipRetire, build_delete_plan
-from alasio.deploy_dev.store import BucketNotFound, ObjectNotFound, StoreError
+from alasio.deploy_dev.store import BucketNotFound, ObjectInfo, ObjectNotFound, StoreError, VerifyRequest
 from alasio.ext.cache import cached_property_async_trio_lock
 from alasio.logger import logger
 from alasio.logger.utils import stringify_event
@@ -68,11 +68,6 @@ STATUS_FAILED = 'failed'
 KIND_CONTENT = 'content'
 KIND_BARRIER = 'barrier'
 KIND_MANIFEST = 'manifest'
-
-# which answer of the mirror a RemoteState came from
-SOURCE_LIST = 'list'
-SOURCE_HEAD = 'head'
-SOURCE_ABSENT = 'absent'
 
 # the outcome of comparing one local file with what the mirror reports
 COMPARE_UPLOAD = 'upload'
@@ -118,7 +113,7 @@ class _Entry:
     """
     The number of one file in the progress report.
 
-    A file may print twice, a HEAD and then the line of the decision, and the
+    A file may print twice, a VARI and then the line of the decision, and the
     two lines are one entry of the report: the number is allocated at the first
     of them and reused by the second.
 
@@ -163,23 +158,7 @@ class _Entry:
         return entry
 
 
-class RemoteState(msgspec.Struct):
-    """
-    What the mirror reports about one key, and what that proves.
-
-    Attributes:
-        info (ObjectInfo): The state of the object, None when the key is absent
-        md5 (str): Content MD5 the answer proves, '' when it proves none
-        source (str): SOURCE_LIST / SOURCE_HEAD / SOURCE_ABSENT, which answer
-            it was
-    """
-
-    info: "ObjectInfo" = None
-    md5: str = ''
-    source: str = SOURCE_LIST
-
-
-def compare(item, state):
+def compare(item, info):
     """
     Whether the local file has to be written again.
 
@@ -189,14 +168,15 @@ def compare(item, state):
 
     Args:
         item (UploadItem): The local file
-        state (RemoteState): What the mirror reports about its key
+        info (ObjectInfo): What the mirror reports about its key, None when the
+            key is absent
 
     Returns:
         str: COMPARE_SAME / COMPARE_UPLOAD
     """
-    if state.info is None or state.info.size != item.size:
+    if info is None or info.size != item.size:
         return COMPARE_UPLOAD
-    if state.md5 and state.md5 == item.md5:
+    if info.md5 and info.md5 == item.md5:
         return COMPARE_SAME
     return COMPARE_UPLOAD
 
@@ -225,7 +205,9 @@ class ChannelUpload:
             remote_name (str): Name of the remote, for the log and the result
             grace (int): Seconds a generation must have stopped being the
                 current one before its keys are removed. Defaults to 3600
-            concurrency (int): Requests in flight at once, 1 to MAX_CONCURRENCY
+            concurrency (int): Files handled at once, 1 to MAX_CONCURRENCY;
+                1 publishes them one at a time in manifest order, the requests
+                in flight are limited by the store API
         """
         self.local = local
         self.store = store
@@ -238,12 +220,15 @@ class ChannelUpload:
             # as well; this is the same refusal for a caller that builds the
             # channel by hand
             raise ValueError(f'grace must be > 0 seconds, got {self.grace}')
-        # the cap is a property of the tool, not of the config: more requests in
-        # flight than this only move the queue into the connection pool
+        # the number of files handled at once decides whether the run walks
+        # the manifest in order or lets trio schedule the files; the requests
+        # in flight are limited by the store API
         self.concurrency = max(1, min(int(concurrency), MAX_CONCURRENCY))
-        # every remote operation of the run, the transfers and the lookups
-        # alike, comes out of this one budget
-        self.remote_limit = trio.Semaphore(self.concurrency)
+        # one budget for the writes of the run: the store API bounds the
+        # requests it sends, but a write waits here before it takes its report
+        # entry and logs its line, so a queued PUT or DELETE holds no entry
+        # and prints nothing until it is allowed to start
+        self.write_limit = trio.Semaphore(self.concurrency)
         # the progress report: entries announced, the denominator of every line
         self.total = 0
 
@@ -270,35 +255,47 @@ class ChannelUpload:
         run announced, so the last entry of a run reads `n/n`.
 
         Args:
-            action (str): 'SAME', 'PUT', 'HEAD' or 'DELETE'
+            action (str): 'SAME', 'PUT', 'WOULD PUT', 'VARI', 'LIST', 'GET',
+                'DEL', 'WOULD DEL', 'RMDIR' or 'WOULD RMDIR'
             relative (str): Key of the object
             size (int): Size of the object in bytes, None for a line whose key
                 is not the object the report measures. Defaults to None
             note (str): What the line says after the key, e.g. 'manifest'.
                 Defaults to ''
             number (int): The entry this line belongs to, None for a request
-                outside the count, e.g. a HEAD of the barrier before the total
+                outside the count, e.g. a VARI of the barrier before the total
                 is known. Defaults to None
         """
         progress.step(action, relative, size, note=note, number=number, total=self.total)
 
-    def _etag_md5(self, info):
+    def _list_progress(self, event):
         """
-        The content MD5 an ETag proves, '' when it proves none.
+        Log one listing request before it starts.
 
-        A store declares that the ETag of a single PUT is the MD5 of the
-        content; a bucket switched to a KMS key keeps answering with an ETag
-        that is not one, so the shape is checked as well.
+        Like the other lines of the report, the line is written immediately
+        before the request it names starts, so a long listing shows each
+        request in flight instead of staying silent. The store reports the
+        position of the request and the number of requests known so far.
 
         Args:
-            info (ObjectInfo): What the mirror reports, None for an absent key
-
-        Returns:
-            str: The ETag when it is a usable MD5, '' otherwise
+            event (ListProgress): What the store's list() reported
         """
-        if info is None or not self.store.CAPABILITIES.etag_md5:
-            return ''
-        return info.etag if MD5_HEX.match(info.etag) else ''
+        progress.step(
+            'LIST', event.key or self.channel, number=event.index, total=event.total)
+
+    def _verify_progress(self, event):
+        """
+        Log one batch proof request before it starts.
+
+        The batch reports each proof when the store admits it to a proof
+        channel and is about to send the request, so the lines of a large
+        batch follow the proofs in flight instead of listing every candidate
+        up front.
+
+        Args:
+            event (VerifyProgress): What the store's verify_many() reported
+        """
+        self._step('VARI', event.relative, note='the stored object')
 
     @cached_property_async_trio_lock
     async def snapshot(self):
@@ -323,7 +320,7 @@ class ChannelUpload:
                 key would only make it slower and noisier
         """
         try:
-            return await self.store.list()
+            return await self.store.list(on_progress=self._list_progress)
         except BucketNotFound as e:
             raise ConfigError(f'{self._where()}: {e}') from None
         except Exception as e:  # noqa: BLE001 - one pair must not stop the run
@@ -332,153 +329,166 @@ class ChannelUpload:
 
     async def _resolve(self, item, entry=None):
         """
-        What the mirror reports about one key, with the cheapest answer first.
+        What the mirror reports about one key and whether it proves the file.
 
         The ladder, and each step is only taken when the one above cannot
         decide:
 
         1. the listing of the run: one request for the whole workspace, taken
-           once, and enough for every key whose ETag is an MD5. It is also how a
-           key that is not on the mirror is known to be absent, so a first
-           publication costs one listing and one PUT per file, no lookup;
-        2. a HEAD of the key: the same values for one object, when the listing
-           holds the key but cannot prove it;
-        3. nothing: a mirror that reports no comparable digest cannot prove the
-           file, and the run fails instead of guessing.
+           once, and enough for every key whose entry carries the MD5 of its
+           content. It is also how a key that is not on the mirror is known to
+           be absent, so a first publication costs one listing and one PUT per
+           file, no lookup;
+        2. store.verify(): when the listing holds the key with the size of the
+           local file but carries no MD5, one call proves the stored object (a
+           302 digest of 123pan, a HEAD of COS) without downloading it;
+        3. nothing: a store that cannot prove the object fails instead of
+           guessing.
 
         Args:
             item (UploadItem): The local file
-            entry (_Entry): The entry of the file in the report, so a HEAD and
-                the line after it share the number. None for a lookup outside
-                the report, e.g. the barrier before the plan is known
+            entry (_Entry): The entry of the file in the report, so a VARI
+                and the line after it share the number. None for a lookup
+                outside the report, e.g. the barrier before the plan is known
 
         Returns:
-            RemoteState: What the mirror reports and what it proves
+            ObjectInfo: What the mirror reports about the key, with md5 filled
+                when the store proved the stored bytes are the local file; None
+                when the key is absent
 
         Raises:
             IncompleteStore: If the object has the size of the file and the
-                mirror reports no digest that can be compared
+                store cannot prove which of the two is the current one
         """
         info = (await self.snapshot).objects.get(item.relative)
         if info is None:
             # the listing is the whole workspace at the start of the run, and
             # the lock of the channel keeps another writer out of it: a key it
             # does not hold is not on the mirror
-            return RemoteState(info=None, md5='', source=SOURCE_ABSENT)
-        md5 = self._etag_md5(info)
-        # a different size is a decision of its own: the file has to be
-        # written, and a HEAD would answer nothing new
-        if md5 or info.size != item.size:
-            return RemoteState(info=info, md5=md5, source=SOURCE_LIST)
+            return None
+        if info.size != item.size or info.md5:
+            # a different size has to be written anyway, and an entry that
+            # carries the MD5 of the content decides the key on its own
+            return info
         try:
-            async with self.remote_limit:
-                # claimed right before the line: the number of a line is its
-                # position in the report, not the position of its key in the
-                # queue, so the report of a concurrent run stays in order
+            # claimed right before the line: the number of a line is its
+            # position in the report, not the position of its key in the
+            # queue, so the report of a concurrent run stays in order
+            def on_progress():
+                """Print the VARI line right before the proof request starts."""
                 number = None if entry is None else entry.claim()
-                self._step('HEAD', item.relative, note='the stored object', number=number)
-                head = await self.store.head(item.relative)
+                self._step('VARI', item.relative, note='the stored object', number=number)
+
+            same = await self.store.verify(
+                item.relative, item.md5, info, on_progress=on_progress)
         except ObjectNotFound:
             # the key went away between the listing and the lookup, or the
             # listing named an object the store no longer holds
-            return RemoteState(info=None, md5='', source=SOURCE_ABSENT)
-        md5 = self._etag_md5(head)
-        if md5 or head.size != item.size:
-            return RemoteState(info=head, md5=md5, source=SOURCE_HEAD)
-        raise IncompleteStore(
-            f'{self._where()}: {item.relative} is on the mirror with the size of the local '
-            f'file but no digest that can be compared (etag="{head.etag}"), so the store '
-            f'cannot prove which of the two is the current one'
+            return None
+        if not same:
+            return info
+        return ObjectInfo(
+            size=info.size,
+            last_modified=info.last_modified,
+            md5=item.md5,
+            checksum=info.checksum,
         )
 
     async def _verify(self, info, item, number):
         """
         Check that the object the mirror holds is the local file.
 
-        The evidence, cheapest first, and each kind is a statement about the
-        stored object rather than about the request that wrote it:
-
-        1. the ETag of a single PUT is the MD5 of the content, when the store
-           declares it (etag_md5). Comparing it costs nothing;
-        2. the store reports a digest of the stored object on a HEAD
-           (head_checksum), in the same form its PUT reported it. The value of
-           the PUT and the value of the HEAD are compared, so a key overwritten
-           after the write is caught without downloading the object and without
-           computing the digest here;
-        3. neither: the store cannot show that the write landed.
-
-        The size alone is never accepted: an object of the right length can
-        hold other bytes.
+        An answer that carries the MD5 of the content (the ETag of a single PUT
+        of COS, or the server digest a put() of 123pan reports) is compared
+        directly and costs no request. An answer that carries none is proven by
+        the store: one HEAD of COS compares the CRC64 the PUT reported with the
+        stored object, and one 302 digest of 123pan compares the server MD5
+        with the local one. The size alone is never accepted: an object of the
+        right length can hold other bytes.
 
         Args:
             info (ObjectInfo): What the mirror reports about the written object
             item (UploadItem): The local file
-            number (int): The entry of the progress report, for the HEAD line
+            number (int): The entry of the progress report, for the VARI line
 
         Returns:
             bool: True when the object is the local file
 
         Raises:
-            IncompleteStore: If the mirror reports no digest of either kind
-            StoreError: If the HEAD fails
+            IncompleteStore: If the mirror reports nothing the store can prove
+            StoreError: If the verification fails
         """
-        capabilities = self.store.CAPABILITIES
-        if self._etag_md5(info):
-            return info.etag == item.md5
-        if capabilities.head_checksum and info.checksum:
-            async with self.remote_limit:
-                self._step('HEAD', item.relative, note='the checksum of the stored object', number=number)
-                head = await self.store.head(item.relative)
-            if not head.checksum:
-                raise IncompleteStore(
-                    f'{self._where()}: {item.relative} was written but the HEAD of it '
-                    f'reports no checksum, although the store promises one'
-                )
-            return head.checksum == info.checksum
-        raise IncompleteStore(
-            f'{self._where()}: {item.relative} was written but neither its ETag '
-            f'("{info.etag}") nor a HEAD checksum proves it, so the store cannot show '
-            f'that the write landed'
-        )
+        if info.md5:
+            return info.md5 == item.md5
 
-    async def _put(self, item, kind, entry):
+        def on_progress():
+            """Print the VARI line right before the checksum request starts."""
+            self._step(
+                'VARI', item.relative, note='the checksum of the stored object', number=number)
+
+        return await self.store.verify(item.relative, item.md5, info, on_progress=on_progress)
+
+    async def _put(self, item, kind, entry, via=''):
         """
         Write one file and verify the answer of the mirror.
 
         Args:
             item (UploadItem): The file to write
             kind (str): KIND_CONTENT / KIND_BARRIER / KIND_MANIFEST
-            entry (_Entry): The entry of the file in the report, claimed inside
-                the limit: the line is written once the transfer is allowed to
-                start, so a task that is still queued holds no entry and the
-                report stays in order
+            entry (_Entry): The entry of the file in the report, claimed when
+                the store reports the upload request
+            via (str): Channel that proved the stored object before this write,
+                'webdav' or 'cdn', '' when the decision needed no proof.
+                Defaults to ''
 
         Raises:
             PublishError: If the write fails or the object does not verify
         """
         note = kind if kind != KIND_CONTENT else ''
-        async with self.remote_limit:
+        if via:
+            note = f'{note} via {via}' if note else f'via {via}'
+
+        def on_progress():
+            """Print the PUT line right before the store sends the request."""
             number = entry.claim()
             self._step('PUT', item.relative, item.size, note=note, number=number)
+
+        # the entry and the line wait for the store: preparing collections and
+        # waiting for an upload slot are not an upload in flight yet, so the
+        # line is written by the callback right before the request is sent
+        async with self.write_limit:
             info = await self.store.put(
                 item.relative, item.file, item.size, item.md5,
                 content_type=content_type(item.relative),
+                on_progress=on_progress,
             )
+        # the callback has claimed the entry; asking again is a no-op when it
+        # ran and keeps the number valid for a store that did not use it
+        number = entry.claim()
         if not await self._verify(info, item, number):
             raise PublishError(
                 f'{self._where()}: {item.relative} was written but the mirror reports '
-                f'size={info.size} etag={info.etag}, expected size={item.size} md5={item.md5}'
+                f'size={info.size} md5={info.md5}, expected size={item.size} md5={item.md5}'
             )
 
     async def _sync(self, relatives, dry_run=False):
         """
         Publish the content files of the generation, a few at a time.
 
-        Each file runs its own pipeline — resolve its key, compare, write it if
-        it differs — so a key the listing already proves costs no request at
-        all and a key it cannot prove is asked about while the others are being
-        written. The entry of a file in the report is claimed when the file
-        reaches it, so the lines of a concurrent run read as a progress bar.
+        In serial mode each file runs its own pipeline — resolve its key,
+        compare, write it if it differs — so the lines follow the manifest.
+        In concurrent mode the listing decides which keys need a proof: a key
+        absent from the listing or already carrying an MD5 is decided without a
+        network proof, and the other keys are collected into one verify_many()
+        batch built from the listing alone (without waiting for the local
+        files). Each result is handled in a task of its own. The handler logs its
+        decision and signals `task_status.started()`, so the result loop asks the
+        batch for the next result only after that line: the batch summary written
+        when `verify_many()` ends follows every SAME / WOULD PUT line. An upload
+        keeps running in the task after the signal, concurrently with the
+        remaining results. Local reads started by `LocalGeneration.start()` and
+        network proofs of `verify_many()` run in their own tasks throughout, so
+        local IO and network IO stay parallel.
 
         Args:
             relatives (List[str]): Keys of the content files, in manifest order
@@ -499,30 +509,117 @@ class ChannelUpload:
         # and the keys to retire continue from where the content stopped
         counter = itertools.count(1)
 
-        async def one(relative):
-            item = await self.local.item(relative)
-            entry = _Entry(counter)
-            outcome = compare(item, await self._resolve(item, entry))
-            if outcome == COMPARE_SAME:
-                self._step('SAME', item.relative, item.size, number=entry.claim())
-            elif dry_run:
-                self._step('PUT', item.relative, item.size, number=entry.claim())
-            else:
-                await self._put(item, KIND_CONTENT, entry)
-            found[relative] = (outcome, item)
+        if not relatives:
+            return []
 
         if self.concurrency == 1:
+            async def one(relative):
+                item = await self.local.item(relative)
+                entry = _Entry(counter)
+                outcome = compare(item, await self._resolve(item, entry))
+                if outcome == COMPARE_SAME:
+                    self._step('SAME', item.relative, item.size, number=entry.claim())
+                elif dry_run:
+                    self._step('WOULD PUT', item.relative, item.size, number=entry.claim())
+                else:
+                    await self._put(item, KIND_CONTENT, entry)
+                found[relative] = (outcome, item)
+
             # one at a time, in the order of the manifest: the progress lines of
             # a serial run follow the manifest, not the scheduler
             for relative in relatives:
                 await one(relative)
-        else:
-            try:
-                async with trio.open_nursery() as nursery:
-                    for relative in relatives:
-                        nursery.start_soon(one, relative)
-            except BaseExceptionGroup as group:
-                raise first_failure(group) from None
+            return [found[relative] for relative in relatives]
+
+        listing = await self.snapshot
+        requests = []
+
+        try:
+            async with trio.open_nursery() as nursery:
+                async def resolve_local(relative, info):
+                    """Decide a key that needs no network proof, local read only."""
+                    item = await self.local.item(relative)
+                    entry = _Entry(counter)
+                    if info is not None and compare(item, info) == COMPARE_SAME:
+                        self._step(
+                            'SAME', item.relative, item.size, number=entry.claim())
+                        found[item.relative] = (COMPARE_SAME, item)
+                        return
+                    if dry_run:
+                        self._step(
+                            'WOULD PUT', item.relative, item.size, number=entry.claim())
+                    else:
+                        await self._put(item, KIND_CONTENT, entry)
+                    found[item.relative] = (COMPARE_UPLOAD, item)
+
+                for relative in relatives:
+                    info = listing.objects.get(relative)
+                    if info is None or info.md5:
+                        # absent from the listing, or the listing carries the
+                        # MD5 of the content: decided without a proof request
+                        nursery.start_soon(resolve_local, relative, info)
+                        continue
+                    # the verification line is reported by verify_many() when
+                    # the proof request starts, not here for the whole batch
+                    requests.append(VerifyRequest(relative=relative, info=info))
+
+                async def handle_result(result, task_status=trio.TASK_STATUS_IGNORED):
+                    """
+                    Compare one proof result with its local file, maybe put it.
+
+                    The decision line is logged before the task signals it has
+                    started, so the result loop only asks the batch for the next
+                    result after that line: the batch summary logged when
+                    verify_many() ends follows every decision line. An upload
+                    keeps running in this task after the signal, concurrently
+                    with the remaining results and their uploads.
+
+                    Args:
+                        result (VerifyResult): One result of verify_many()
+                        task_status (TaskStatus): Startup status of nursery.start(),
+                            so the result loop waits until the decision is logged
+                    """
+                    info = listing.objects[result.relative]
+                    item = await self.local.item(result.relative)
+                    entry = _Entry(counter)
+                    shown = ObjectInfo(
+                        size=info.size,
+                        last_modified=info.last_modified,
+                        md5=result.md5,
+                        checksum=info.checksum,
+                    )
+                    note = f'via {result.via}' if result.via else ''
+                    if compare(item, shown) == COMPARE_SAME:
+                        self._step(
+                            'SAME', item.relative, item.size, note=note,
+                            number=entry.claim())
+                        found[item.relative] = (COMPARE_SAME, item)
+                        task_status.started()
+                    elif dry_run:
+                        self._step(
+                            'WOULD PUT', item.relative, item.size, note=note,
+                            number=entry.claim())
+                        found[item.relative] = (COMPARE_UPLOAD, item)
+                        task_status.started()
+                    else:
+                        task_status.started()
+                        await self._put(
+                            item, KIND_CONTENT, entry, via=result.via)
+                        found[item.relative] = (COMPARE_UPLOAD, item)
+
+                if requests:
+                    results = self.store.verify_many(
+                        requests, on_progress=self._verify_progress)
+                    try:
+                        async for result in results:
+                            # wait for the decision line, then the task keeps
+                            # uploading; the batch summary only follows once
+                            # every decision has been logged
+                            await nursery.start(handle_result, result)
+                    finally:
+                        await results.aclose()
+        except BaseExceptionGroup as group:
+            raise first_failure(group) from None
         return [found[relative] for relative in relatives]
 
     def _skipped(self, error):
@@ -609,7 +706,6 @@ class ChannelUpload:
             IncompleteStore: If the store cannot prove the objects it holds
             PublishError: If a request fails
         """
-        require_capabilities(self.store.CAPABILITIES, self._where())
         # a run takes its own view of the mirror: a second run of the same
         # instance decides on a fresh listing, not on the one before its writes
         cached_property_async_trio_lock.pop(self, 'snapshot')
@@ -673,7 +769,8 @@ class ChannelUpload:
             # position fixed by the queue would print out of order, because the
             # tasks of a concurrent run are scheduled by trio, not by the
             # manifest
-            self.total = len(manifest.files) + 1 + len(retire.keys)
+            self.total = (
+                len(manifest.files) + 1 + len(retire.keys) + len(retire.folders))
 
             # the content files are the entries 1..len(content), then the
             # barrier and the contract
@@ -703,7 +800,7 @@ class ChannelUpload:
                 if outcome == COMPARE_SAME:
                     self._step('SAME', item.relative, item.size, note=kind, number=number)
                 elif dry_run:
-                    self._step('PUT', item.relative, item.size, note=kind, number=number)
+                    self._step('WOULD PUT', item.relative, item.size, note=kind, number=number)
                 else:
                     await self._put(item, kind, _Entry.single(number))
 
@@ -743,7 +840,8 @@ class ChannelUpload:
 
         Args:
             listing (ObjectListing): The mirror as it was before the writes
-            state (RemoteState): What the mirror reports about the contract
+            state (ObjectInfo): What the mirror reports about the contract, None
+                when the key is absent
             item (UploadItem): The local contract
             manifest (Manifest): The generation this run publishes
 
@@ -754,23 +852,22 @@ class ChannelUpload:
         Raises:
             StoreError: If the read fails
         """
-        if state.md5 and state.md5 == item.md5:
-            # the ETag of the listing proves the mirror holds this very file, so
+        if state is not None and state.md5 and state.md5 == item.md5:
+            # the MD5 of the listing proves the mirror holds this very file, so
             # its files are the files of this run
             return manifest.files
         if MANIFEST_KEY not in listing.objects:
             # a first publication: no generation is being replaced
             return None
         try:
-            async with self.remote_limit:
-                # a line of its own, unnumbered: the plan it feeds is what the
-                # report counts, and the entries start once that is known
-                self._step('GET', MANIFEST_KEY, note='the contract of the mirror')
-                data = await self.store.get(MANIFEST_KEY)
+            # a line of its own, unnumbered: the plan it feeds is what the
+            # report counts, and the entries start once that is known
+            self._step('GET', MANIFEST_KEY, note='the contract of the mirror')
+            data = await self.store.get(MANIFEST_KEY)
         except ObjectNotFound:
             # the contract went away between the listing and the read
             return None
-        if state.md5 and hashlib.md5(data).hexdigest() != state.md5:
+        if state is not None and state.md5 and hashlib.md5(data).hexdigest() != state.md5:
             # the contract was rewritten after the listing: the two name
             # different generations, and neither is one this run can keep
             logger.debug(
@@ -851,7 +948,8 @@ class ChannelUpload:
         itself already succeeded, so a delete never fails the pair.
 
         Args:
-            retire (DeletePlan): The keys to delete
+            retire (DeletePlan): The keys to delete and the collections to
+                remove
             listing (ObjectListing): The listing the plan was built on, for the
                 size of each key
             first_number (int): The entry of the first key of the plan
@@ -862,7 +960,7 @@ class ChannelUpload:
                 run returns the keys of the plan: nothing was attempted, so the
                 plan is the honest answer
         """
-        if not retire.keys:
+        if not retire.keys and not retire.folders:
             return []
         logger.hr(f'Cleanup {self.channel}', level=2)
         # the entries of the round, in the order the lines are written
@@ -871,14 +969,18 @@ class ChannelUpload:
         async def one(relative):
             size = listing.objects[relative].size
             if dry_run:
-                self._step('WOULD DELETE', relative, size, number=next(counter))
+                self._step('WOULD DEL', relative, size, number=next(counter))
                 return relative
             try:
-                async with self.remote_limit:
-                    # taken inside the limit: a task that is still queued has
-                    # no line yet, so it must not take an entry
-                    self._step('DELETE', relative, size, number=next(counter))
-                    await self.store.delete(relative)
+                def on_progress():
+                    """Print the DELETE line right before the request starts."""
+                    self._step('DEL', relative, size, number=next(counter))
+
+                async with self.write_limit:
+                    # printed by the store when the delete limiter admits the
+                    # request, so a queued delete holds no entry and prints no
+                    # line until it is allowed to start
+                    await self.store.delete(relative, on_progress=on_progress)
             except Exception as e:  # noqa: BLE001 - one key must not stop the rest
                 logger.warning(f'{self._where()}: cannot delete "{relative}": {e}')
                 return None
@@ -900,12 +1002,21 @@ class ChannelUpload:
             results = [results[relative] for relative in retire.keys]
 
         if retire.folders:
-            logger.debug(
-                f'{self._where()}: remove {len(retire.folders)} empty folder(s)')
-            try:
-                await self.store.remove_dirs(retire.folders)
-            except Exception as e:  # noqa: BLE001 - an empty folder is cosmetic
-                logger.warning(
-                    f'{self._where()}: cannot remove {len(retire.folders)} empty '
-                    f'folder(s): {e}')
+            if dry_run:
+                for folder in retire.folders:
+                    self._step('WOULD RMDIR', folder, number=next(counter))
+            else:
+                logger.debug(
+                    f'{self._where()}: remove {len(retire.folders)} empty folder(s)')
+                try:
+                    def on_folder_progress(folder):
+                        """Print the RMDIR line right before the folder work starts."""
+                        self._step('RMDIR', folder, number=next(counter))
+
+                    await self.store.remove_dirs(
+                        retire.folders, on_progress=on_folder_progress)
+                except Exception as e:  # noqa: BLE001 - an empty folder is cosmetic
+                    logger.warning(
+                        f'{self._where()}: cannot remove {len(retire.folders)} empty '
+                        f'folder(s): {e}')
         return [relative for relative in results if relative is not None]

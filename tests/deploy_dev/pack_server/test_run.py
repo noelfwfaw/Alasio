@@ -2,22 +2,26 @@
 Tests for PackRun: one config is generated and then published, in that order.
 
 The generation (PackRepo / Repo) is faked on the run module, the config reader is
-real and the publication runs over the in-process COS service, so the tests check
-the chain itself: a config that fails to generate is not published, a failed
-publication is reported, and the two halves see the same config object.
+real and the publication runs over the in-process COS and 123pan WebDAV services,
+so the tests check the chain itself: a config that fails to generate is not
+published, a failed publication is reported, and the two halves see the same
+config object.
 
 `run_config()` takes a config object that the caller read and runs under a lock
 the caller holds: the entry of the run directory lists the folder, reads each
 file and takes the lock, so the order of the configs, the per-config log files
 and the lock are tested there.
 
-The matrix of `--action` / `--dry-run` (TestTheFiveRuns) is the one place where a
-whole log is asserted: only the clone is replaced, so the generation is the flow
-of Repo over the mock repo, the publication is the real one over the fake COS
-service, and its transfers are one at a time. The other tests stub the steps,
+The matrix of `--action` / `--dry-run` (TestTheFiveRuns) and TestWebDavWholeRun
+assert whole logs: the generation is the flow of Repo over the mock repo and the
+publication is the real one over the in-process services. The first publication
+to the fake 123pan service transfers one at a time; the reruns gate the fake
+service to fix the order of the concurrent proof results and assert the
+two-sided proof, its fallback and its breaker. The other tests stub the steps,
 because what they decide is not what a step logs.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +30,7 @@ import trio
 import alasio.deploy_dev.pack_server.run as run_module
 from alasio.codegen.pypisite.flat.gen import STYLE_FILE
 from alasio.deploy_dev.pack_server.model import (
-    STEP_GENERATE, STEP_UPLOAD, ConfigError, PackRepoConfig, PackRepoModel, RepoConfig, RunSteps
+    STEP_GENERATE, STEP_UPLOAD, ConfigError, PackRepoConfig, PackRepoModel, RepoConfig, RunSteps, WebDavRemote
 )
 from alasio.deploy_dev.pack_server.publish.channel import ChannelUpload
 from alasio.deploy_dev.pack_server.repo import Repo
@@ -43,6 +47,7 @@ from tests.deploy_dev.pack_server.publish.conftest import (
     AUTHOR, BRANCH, BROKEN_VALUE_CONFIG, CHANNEL, REPO, Generation, make_model, make_remote, write_text_config
 )
 from tests.deploy_dev.pack_server.test_repo import make_repo, register_wheels
+from tests.deploy_dev.store.pan123webdav.fake_pan123webdav import FakePan123WebDav
 
 # the fixtures of the publication, reused here: the services of the mirror and the
 # credentials belong to that package, and the run drives the real publication
@@ -130,8 +135,8 @@ def stub_generation(monkeypatch, calls=None, fail=()):
     """
     calls = [] if calls is None else calls
 
-    def generate(config):
-        name = config.data.workspace_name
+    def generate(self):
+        name = self.config.data.workspace_name
         if name in fail:
             raise ValueError(f'cannot pack {name}')
         # the generator writes pack/{workspace}; the name of the fixture channel
@@ -146,12 +151,12 @@ def stub_generation(monkeypatch, calls=None, fail=()):
         # wrote: the flow answers the record of the file, not a summary of it
         return SimpleNamespace(latest=RepoLatest(generation.path(f'packrepo/{LATEST_FILE}')))
 
-    def plan(config):
-        calls.append(('plan', config.data.workspace_name))
+    def plan(self):
+        calls.append(('plan', self.config.data.workspace_name))
         return {'latest': '', 'window': 0, 'present': 0, 'barrier': ''}
 
-    monkeypatch.setattr(run_module, '_generate', generate)
-    monkeypatch.setattr(run_module, '_plan', plan)
+    monkeypatch.setattr(PackRun, '_generate', generate)
+    monkeypatch.setattr(PackRun, '_plan', plan)
     return calls
 
 
@@ -159,16 +164,17 @@ class TestTheClone:
     """The clone is built from the config reader, whose file names its folder."""
 
     def test_the_config_reader_reaches_the_clone(self, run_dir, monkeypatch):
-        """The generation hands the reader to the clone of its repo, and so does the plan."""
+        """The generation hands the reader to the clone of its repo, once per run."""
         write_config(run_dir)
         seen = []
+        repo = object()
 
         class FakePackRepo:
             def __init__(self, config):
                 seen.append(config)
 
             def run(self):
-                return None
+                return repo
 
         class FakeRepo:
             def __init__(self, repo, config):
@@ -186,9 +192,43 @@ class TestTheClone:
         monkeypatch.setattr(run_module, 'PackRepo', FakePackRepo)
         monkeypatch.setattr(run_module, 'Repo', FakeRepo)
         config = read_config(run_dir)
-        run_module._generate(config)
-        run_module._plan(config)
-        assert seen == [config, config]
+        runner = PackRun(config)
+        runner._generate()
+        runner._plan()
+        assert seen == [config]
+        assert runner.repo is repo
+
+    def test_the_repo_cache_is_used_when_set(self, run_dir, monkeypatch):
+        """A repo set on the run, the way CI sets its checkout, skips the clone."""
+        write_config(run_dir)
+        repo = object()
+        seen = []
+
+        class FakePackRepo:
+            def __init__(self, config):
+                raise AssertionError('PackRepo must not be built when repo is set')
+
+        class FakeRepo:
+            def __init__(self, repo, config):
+                seen.append(repo)
+
+            def run(self):
+                pass
+
+            def plan(self):
+                return {}
+
+            def commit(self):
+                pass
+
+        monkeypatch.setattr(run_module, 'PackRepo', FakePackRepo)
+        monkeypatch.setattr(run_module, 'Repo', FakeRepo)
+        config = read_config(run_dir)
+        runner = PackRun(config)
+        runner.repo = repo
+        runner._generate()
+        runner._plan()
+        assert seen == [repo, repo]
 
 
 class TestPackRun:
@@ -205,11 +245,11 @@ class TestPackRun:
         write_config(run_dir)
         stub_generation(monkeypatch)
         seen = []
-        generate = run_module._generate
+        generate = PackRun._generate
 
-        def checked_generate(config):
-            seen.append(config)
-            return generate(config)
+        def checked_generate(self):
+            seen.append(self.config)
+            return generate(self)
 
         original = ChannelUpload.run
 
@@ -217,10 +257,10 @@ class TestPackRun:
             seen.append(self.local.workspace)
             return await original(self, dry_run)
 
-        monkeypatch.setattr(run_module, '_generate', checked_generate)
+        monkeypatch.setattr(PackRun, '_generate', checked_generate)
         monkeypatch.setattr(ChannelUpload, 'run', checked_upload)
         config = read_config(run_dir)
-        await PackRun(client=credentials_env.client()).run_config(config)
+        await PackRun(config, client=credentials_env.client()).run_config()
         # the generation gets the object, the publication the folder of the same
         # workspace: one file, one read
         assert seen[0] is config
@@ -234,7 +274,7 @@ class TestPackRun:
         write_config(run_dir)
         stub_generation(monkeypatch, fail=(CHANNEL,))
         with pytest.raises(ValueError, match=f'cannot pack {CHANNEL}'):
-            await PackRun(client=credentials_env.client()).run_config(read_config(run_dir))
+            await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
@@ -247,7 +287,7 @@ class TestPackRun:
         """
         write_text_config(run_dir, BROKEN_VALUE_CONFIG, FILE)
         with pytest.raises(ConfigError, match='Concurrency'):
-            await PackRun(client=credentials_env.client()).run_config(read_config(run_dir))
+            await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
@@ -318,17 +358,17 @@ def real_generation(monkeypatch, mirror):
         mirror (MockMirror): The mirror the wheels of the flow are fetched from
     """
 
-    def generate(config):
-        gen = Repo(make_repo(), config.data, client=mirror.client)
+    def generate(self):
+        gen = Repo(make_repo(), self.config.data, client=mirror.client)
         gen.run()
         gen.commit()
         return gen
 
-    def plan(config):
-        return Repo(make_repo(), config.data, client=mirror.client).plan()
+    def plan(self):
+        return Repo(make_repo(), self.config.data, client=mirror.client).plan()
 
-    monkeypatch.setattr(run_module, '_generate', generate)
-    monkeypatch.setattr(run_module, '_plan', plan)
+    monkeypatch.setattr(PackRun, '_generate', generate)
+    monkeypatch.setattr(PackRun, '_plan', plan)
 
 
 def generate_workspace(config, mirror):
@@ -478,12 +518,35 @@ def upload_log():
 INFO | UPLOAD
 ----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
 INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
-INFO |   PUT 1/5  892.00B packdep/alasio/2.0.3/full.pack
-INFO |   PUT 2/5   1.09KB packdep/httpx/0.28.1/full.pack
-INFO |   PUT 3/5  761.00B packrepo/{VERSION}/full.pack
+INFO |   LIST    1/1              {CHANNEL}
+INFO |   PUT     1/5      892.00B packdep/alasio/2.0.3/full.pack
+INFO |   PUT     2/5       1.09KB packdep/httpx/0.28.1/full.pack
+INFO |   PUT     3/5      761.00B packrepo/{VERSION}/full.pack
 INFO | [cos-main] {CHANNEL}: version={VERSION} 5 to upload (3.03KB), 0 unchanged, 0 to retire (0.00B)
-INFO |   PUT 4/5   22.00B packrepo/latest.pack  barrier
-INFO |   PUT 5/5  311.00B manifest.json  manifest
+INFO |   PUT     4/5       22.00B packrepo/latest.pack  barrier
+INFO |   PUT     5/5      311.00B manifest.json  manifest
+"""
+
+
+def upload_plan_log():
+    """
+    The log of one planned publication: the same entries, nothing written.
+
+    Returns:
+        str: The log, one WOULD PUT line per key the mirror would receive
+    """
+    return f"""\
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
+INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
+INFO |   LIST    1/1              {CHANNEL}
+INFO |   WOULD PUT    1/5      892.00B packdep/alasio/2.0.3/full.pack
+INFO |   WOULD PUT    2/5       1.09KB packdep/httpx/0.28.1/full.pack
+INFO |   WOULD PUT    3/5      761.00B packrepo/{VERSION}/full.pack
+INFO | [cos-main] {CHANNEL}: version={VERSION} 5 to upload (3.03KB), 0 unchanged, 0 to retire (0.00B)
+INFO |   WOULD PUT    4/5       22.00B packrepo/latest.pack  barrier
+INFO |   WOULD PUT    5/5      311.00B manifest.json  manifest
 """
 
 
@@ -502,7 +565,7 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run_config(config)
+            results = await PackRun(config, client=credentials_env.client()).run_config()
         assert capture.concat() == generation_log(config, workspace_of()) + upload_log()
         assert [result.status for result in results] == ['ok']
         assert results[0].uploaded == 5
@@ -516,8 +579,8 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(action=STEP_GENERATE))
+            results = await PackRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(action=STEP_GENERATE))
         assert capture.concat() == (
             generation_log(config, workspace_of())
             + f'INFO | Config "{config.file}": the upload is skipped\n')
@@ -533,8 +596,8 @@ class TestTheFiveRuns:
         await trio.to_thread.run_sync(generate_workspace, config, mirror)
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(action=STEP_UPLOAD))
+            results = await PackRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD))
         assert capture.concat() == (
             f'INFO | Config "{config.file}": the generation is skipped\n' + upload_log())
         assert [result.status for result in results] == ['ok']
@@ -547,8 +610,8 @@ class TestTheFiveRuns:
         config = read_config(run_dir)
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(dry_run=STEP_GENERATE))
+            results = await PackRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(dry_run=STEP_GENERATE))
         assert capture.concat() == (
             generation_plan_log(config, workspace_of())
             + f'INFO | Config "{config.file}": the upload is skipped\n')
@@ -564,11 +627,323 @@ class TestTheFiveRuns:
         await trio.to_thread.run_sync(generate_workspace, config, mirror)
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
-            results = await PackRun(client=credentials_env.client()).run_config(
-                config, steps=RunSteps(dry_run=STEP_UPLOAD))
+            results = await PackRun(config, client=credentials_env.client()).run_config(
+                steps=RunSteps(dry_run=STEP_UPLOAD))
         assert capture.concat() == (
             f'INFO | Config "{config.file}": the generation is skipped\n'
             f'INFO | Config "{config.file}": the upload is planned, nothing is written\n'
-            + upload_log())
+            + upload_plan_log())
         assert [result.status for result in results] == ['dry-run']
         assert credentials_env.objects == {}
+
+
+# the environment prefix of the webdav remote of the full-run log tests
+WEBDAV_ENV = 'ALASIO_TEST_WEBDAV'
+
+
+@pytest.fixture
+async def fake_pan123():
+    """
+    A fake 123pan WebDAV service for the full-run log tests.
+
+    Yields:
+        FakePan123WebDav: The service, its clients are closed when the test ends
+    """
+    service = FakePan123WebDav()
+    try:
+        yield service
+    finally:
+        await service.aclose()
+
+
+def make_webdav_remote(fake_pan123, **kwargs):
+    """
+    The webdav remote of the fake 123pan service, one transfer at a time.
+
+    One transfer at a time keeps the lines of a publication in the order of the
+    manifest, which is what the whole log of a run is asserted against.
+
+    Args:
+        fake_pan123 (FakePan123WebDav): The service
+        **kwargs: Overrides of the config fields
+
+    Returns:
+        WebDavRemote: The remote
+    """
+    fields = dict(
+        BaseUrl=fake_pan123.base_url,
+        DirectBaseUrl=fake_pan123.direct_base_url,
+        EnvPrefix=WEBDAV_ENV,
+        Concurrency=1,
+    )
+    fields.update(kwargs)
+    return WebDavRemote(**fields)
+
+
+def without_list_progress(log):
+    """
+    Drop the LIST progress lines from a captured log.
+
+    The order of the listing requests and the total known when each one starts
+    depend on how concurrent answers arrive; the listing lines have their own
+    exact tests, so the whole-run assertions keep the rest of the log static.
+
+    Args:
+        log (str): Captured log of a run
+
+    Returns:
+        str: The log without its LIST progress lines
+    """
+    return re.sub(r'^INFO \|   LIST .*\n', '', log, flags=re.M)
+
+
+def put_lines(log):
+    """
+    The PUT progress lines of a log, without their entry numbers.
+
+    A concurrent publication numbers its entries in the order the writes take
+    a slot, which trio schedules in any order; the key, size and note of each
+    line are fixed, so the assertion checks that every PUT line was printed
+    regardless of the order.
+
+    Args:
+        log (str): Captured log of a run
+
+    Returns:
+        list[str]: The sorted PUT lines, with `PUT n/total` reduced to `PUT`
+    """
+    return sorted(
+        re.sub(r'^(INFO \|   PUT)\s+\d+/\d+\s+', r'\1 ', line)
+        for line in log.splitlines()
+        if line.startswith('INFO |   PUT '))
+
+
+def expected_put_lines():
+    """
+    The PUT progress lines of the first publication, without their numbers.
+
+    Returns:
+        list[str]: The sorted expected PUT lines of the workspace
+    """
+    return sorted([
+        'INFO |   PUT 892.00B packdep/alasio/2.0.3/full.pack',
+        'INFO |   PUT 1.09KB packdep/httpx/0.28.1/full.pack',
+        f'INFO |   PUT 761.00B packrepo/{VERSION}/full.pack',
+        'INFO |   PUT 22.00B packrepo/latest.pack  barrier',
+        'INFO |   PUT 311.00B manifest.json  manifest',
+    ])
+
+
+def webdav_upload_log(fake_pan123):
+    """
+    The log of one first publication to the fake 123pan service.
+
+    The listing of the workspace before the first publication answers 404 and
+    checks the base collection, so the warning of the failed attempt is part
+    of the log of that run.
+
+    Args:
+        fake_pan123 (FakePan123WebDav): The service
+
+    Returns:
+        str: The log, one line per key the mirror receives
+    """
+    missing = f'{fake_pan123.base_url}/{CHANNEL}/'
+    header = ' PUBLISH LMESZINC_REPO_MASTER -> PAN123 '.center(100, '-')
+    return f"""\
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+{header}
+INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO |   LIST    1/1              {CHANNEL}
+WARNING | Request to "{missing}" failed (attempt 1/3): HTTPStatusError: Client error '404 Not Found' for url '{missing}'
+INFO |   PUT     1/5      892.00B packdep/alasio/2.0.3/full.pack
+INFO |   PUT     2/5       1.09KB packdep/httpx/0.28.1/full.pack
+INFO |   PUT     3/5      761.00B packrepo/{VERSION}/full.pack
+INFO | [pan123] {CHANNEL}: version={VERSION} 5 to upload (3.03KB), 0 unchanged, 0 to retire (0.00B)
+INFO |   PUT     4/5       22.00B packrepo/latest.pack  barrier
+INFO |   PUT     5/5      311.00B manifest.json  manifest
+"""
+
+
+class TestWebDavWholeRun:
+    """A whole run against a 123pan WebDAV remote, and the logs it writes."""
+
+    @pytest.mark.trio
+    async def test_the_whole_flow(self, run_dir, fake_pan123, mirror, monkeypatch):
+        """No argument: the generation, then the publication through WebDavDriver."""
+        register_wheels(mirror)
+        write_config(run_dir, remotes={'pan123': make_webdav_remote(fake_pan123)})
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', fake_pan123.username)
+        monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', fake_pan123.password)
+        config = read_config(run_dir)
+        real_generation(monkeypatch, mirror)
+        with logger.mock_capture_writer() as capture:
+            results = await PackRun(config, client=fake_pan123.client()).run_config()
+        assert capture.concat() == (
+            generation_log(config, workspace_of()) + webdav_upload_log(fake_pan123))
+        assert [result.status for result in results] == ['ok']
+        assert results[0].remote == 'pan123'
+        assert results[0].uploaded == 5
+        assert f'{CHANNEL}/manifest.json' in fake_pan123.files
+
+    @pytest.mark.trio
+    async def test_a_second_upload_proves_through_both_channels(
+            self, run_dir, fake_pan123, mirror, monkeypatch):
+        """An unchanged rerun logs the two-sided proof and its summary."""
+        register_wheels(mirror)
+        # 900 bytes and two WebDAV slots: the 1.09 KB and 892 B files are
+        # proven by the WebDAV digest, the 761 B file is read back through the
+        # direct link
+        remote = make_webdav_remote(
+            fake_pan123, ReadbackMaxBytes=900, Concurrency=2)
+        write_config(run_dir, remotes={'pan123': remote})
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', fake_pan123.username)
+        monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', fake_pan123.password)
+        config = read_config(run_dir)
+        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as first_capture:
+            [first] = await PackRun(config, client=fake_pan123.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD))
+        assert first.status == 'ok'
+        assert first.uploaded == 5
+        assert put_lines(first_capture.concat()) == expected_put_lines()
+        alasio = f'{CHANNEL}/packdep/alasio/2.0.3/full.pack'
+        httpx = f'{CHANNEL}/packdep/httpx/0.28.1/full.pack'
+        pack = f'{CHANNEL}/packrepo/{VERSION}/full.pack'
+        fake_pan123.direct_gates = {pack: trio.Event()}
+        fake_pan123.get_gate = trio.Event()
+        fake_pan123.get_gate_keys = {httpx}
+        before = len(fake_pan123.requests)
+        results = []
+
+        def seen(path):
+            return any(
+                request_path == path
+                for _method, request_path, _headers, _body in fake_pan123.requests[before:])
+
+        async def run():
+            results.extend(await PackRun(config, client=fake_pan123.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD)))
+
+        with logger.mock_capture_writer() as capture:
+            with trio.fail_after(5):
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    while not (
+                            seen(f'{fake_pan123.direct_base_path}/{pack}')
+                            and seen(f'{fake_pan123.base_path}/{alasio}')
+                            and seen(f'{fake_pan123.base_path}/{httpx}')):
+                        await trio.sleep(0)
+                    # alasio is proven first; release the blocked WebDAV digest
+                    # of httpx, then the direct link of pack
+                    while 'SAME    1/5' not in capture.concat():
+                        await trio.sleep(0)
+                    fake_pan123.get_gate.set()
+                    while 'SAME    2/5' not in capture.concat():
+                        await trio.sleep(0)
+                    fake_pan123.direct_gates[pack].set()
+                    while 'SAME    3/5' not in capture.concat():
+                        await trio.sleep(0)
+        assert without_list_progress(capture.concat()) == f"""\
+INFO | Config "{config.file}": the generation is skipped
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+------------------------------ PUBLISH LMESZINC_REPO_MASTER -> PAN123 ------------------------------
+INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO |   VARI                     packrepo/latest.pack  the stored object
+INFO |   VARI                     manifest.json  the stored object
+INFO |   VARI                     packdep/httpx/0.28.1/full.pack  the stored object
+INFO |   VARI                     packdep/alasio/2.0.3/full.pack  the stored object
+INFO |   VARI                     packrepo/{VERSION}/full.pack  the stored object
+INFO |   SAME    1/5      892.00B packdep/alasio/2.0.3/full.pack  via webdav
+INFO |   SAME    2/5       1.09KB packdep/httpx/0.28.1/full.pack  via webdav
+INFO |   SAME    3/5      761.00B packrepo/{VERSION}/full.pack  via cdn
+INFO | readback: 1 files, 0.0 MiB; digest: 2 files
+INFO | [pan123] {CHANNEL}: version={VERSION} 0 to upload (0.00B), 5 unchanged, 0 to retire (0.00B)
+INFO |   SAME    4/5       22.00B packrepo/latest.pack  barrier
+INFO |   SAME    5/5      311.00B manifest.json  manifest
+"""
+        [second] = results
+        assert second.status == 'ok'
+        assert second.uploaded == 0
+        assert second.skipped == 5
+
+    @pytest.mark.trio
+    async def test_a_failed_readback_falls_back_to_the_digest(
+            self, run_dir, fake_pan123, mirror, monkeypatch):
+        """A rerun whose direct link fails proves the object by 302 instead."""
+        register_wheels(mirror)
+        remote = make_webdav_remote(fake_pan123, Concurrency=2)
+        write_config(run_dir, remotes={'pan123': remote})
+        monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', fake_pan123.username)
+        monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', fake_pan123.password)
+        config = read_config(run_dir)
+        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as first_capture:
+            [first] = await PackRun(config, client=fake_pan123.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD))
+        assert first.status == 'ok'
+        assert first.uploaded == 5
+        assert put_lines(first_capture.concat()) == expected_put_lines()
+        alasio = f'{CHANNEL}/packdep/alasio/2.0.3/full.pack'
+        httpx = f'{CHANNEL}/packdep/httpx/0.28.1/full.pack'
+        pack = f'{CHANNEL}/packrepo/{VERSION}/full.pack'
+        fake_pan123.direct_unavailable = True
+        # two WebDAV slots hold the two largest candidates; the smallest one
+        # overflows to the direct link, fails and falls back to the 302 digest
+        fake_pan123.direct_gates = {pack: trio.Event()}
+        fake_pan123.get_gate = trio.Event()
+        fake_pan123.get_gate_keys = {httpx}
+        before = len(fake_pan123.requests)
+        results = []
+
+        def seen(path):
+            return any(
+                request_path == path
+                for _method, request_path, _headers, _body in fake_pan123.requests[before:])
+
+        async def run():
+            results.extend(await PackRun(config, client=fake_pan123.client()).run_config(
+                steps=RunSteps(action=STEP_UPLOAD)))
+
+        with logger.mock_capture_writer() as capture:
+            with trio.fail_after(5):
+                async with trio.open_nursery() as nursery:
+                    nursery.start_soon(run)
+                    while not (
+                            seen(f'{fake_pan123.direct_base_path}/{pack}')
+                            and seen(f'{fake_pan123.base_path}/{alasio}')
+                            and seen(f'{fake_pan123.base_path}/{httpx}')):
+                        await trio.sleep(0)
+                    while 'SAME    1/5' not in capture.concat():
+                        await trio.sleep(0)
+                    fake_pan123.get_gate.set()
+                    while 'SAME    2/5' not in capture.concat():
+                        await trio.sleep(0)
+                    fake_pan123.direct_gates[pack].set()
+                    while 'SAME    3/5' not in capture.concat():
+                        await trio.sleep(0)
+        assert without_list_progress(capture.concat()) == f"""\
+INFO | Config "{config.file}": the generation is skipped
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+------------------------------ PUBLISH LMESZINC_REPO_MASTER -> PAN123 ------------------------------
+INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO |   VARI                     packrepo/latest.pack  the stored object
+INFO |   VARI                     manifest.json  the stored object
+INFO |   VARI                     packdep/httpx/0.28.1/full.pack  the stored object
+INFO |   VARI                     packdep/alasio/2.0.3/full.pack  the stored object
+INFO |   VARI                     packrepo/{VERSION}/full.pack  the stored object
+INFO |   SAME    1/5      892.00B packdep/alasio/2.0.3/full.pack  via webdav
+INFO |   SAME    2/5       1.09KB packdep/httpx/0.28.1/full.pack  via webdav
+INFO |   SAME    3/5      761.00B packrepo/{VERSION}/full.pack  via webdav
+INFO | readback: 0 files, 0.0 MiB; digest: 3 files
+INFO | [pan123] {CHANNEL}: version={VERSION} 0 to upload (0.00B), 5 unchanged, 0 to retire (0.00B)
+INFO |   SAME    4/5       22.00B packrepo/latest.pack  barrier
+INFO |   SAME    5/5      311.00B manifest.json  manifest
+"""
+        [second] = results
+        assert second.status == 'ok'
+        assert second.uploaded == 0
+        assert second.skipped == 5

@@ -18,11 +18,11 @@ Usage:
 
 import os
 
-from alasio.deploy.simple_pip.cleanup_folder import CleanupByPreserved
 from alasio.deploy_dev.pack_server import progress
 from alasio.ext.path import PathStr
 from alasio.ext.path.atomic import file_remove, folder_rmtree_empty
 from alasio.ext.path.calc import subpath_to, to_posix
+from alasio.ext.path.cleanup import CleanupByPreserved
 from alasio.ext.path.validate import validate_filepath
 from alasio.logger import logger
 
@@ -153,8 +153,9 @@ class WorkspaceCleanup:
         cleaner.register_preserved_folder(blocked)
         cleaner.register_preserved(
             {self.workspace.joinpath(path) for path in self._touched})
-        # the answer is the deepest first, a file before its folder: the
-        # removal runs in its order, a folder that still holds a file is kept
+        # the answer is depth first, a file before its folder and a branch as
+        # one unit: the removal runs in its order, a folder that still holds a
+        # file is kept
         entries = list(cleaner.get_cleanup_entries())
         report_removal(self.workspace, entries)
         removed = 0
@@ -184,13 +185,13 @@ class WorkspaceCleanup:
         a warning, and preserved with its content.
 
         Returns:
-            list[tuple[str, bool]]: (absolute path, is_dir), deepest first
+            list[tuple[str, bool]]: (absolute path, is_dir), depth first
         """
         return list(self._entries())
 
     def _entries(self):
         """
-        The entries of the cleanup, deepest first.
+        The entries of the cleanup, depth first.
 
         Returns:
             list[tuple[str, bool]]: (absolute path, is_dir), the files before
@@ -217,7 +218,7 @@ def report_removal(workspace, entries, dry_run=False):
 
     The line is the one the publication writes for the keys it retires, so a
     run and its plan read the same way, and the local removal reads like the
-    remote one: `DELETE 3/12  1.20MB c1/stale.zip`, `WOULD DELETE` for a plan.
+    remote one: `DEL     3/12      1.20MB c1/stale.zip`, `WOULD DEL` for a plan.
     A folder is the removal of the whole subtree, and carries no size: the size
     of a subtree is the sum of its files, which this line does not walk.
 
@@ -227,7 +228,7 @@ def report_removal(workspace, entries, dry_run=False):
             order WorkspaceCleanup answers
         dry_run (bool): Report the removal without doing it. Defaults to False
     """
-    action = 'WOULD DELETE' if dry_run else 'DELETE'
+    action = 'WOULD DEL' if dry_run else 'DEL'
     entries = list(entries)
     total = len(entries)
     for index, (path, is_dir) in enumerate(entries, start=1):

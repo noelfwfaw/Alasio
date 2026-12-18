@@ -6,9 +6,9 @@
  * the transfer-like dialog. Every edit only touches the dialog draft: save
  * commits the order through handleEdit, a cancel discards it with an "edits
  * discarded" toast, the footer reset button is the single-arg reset through
- * handleReset and closes the dialog. The dnd gestures themselves cannot be
+ * handleReset and closes the dialog. The drop gestures themselves cannot be
  * driven in jsdom (see doc/2026-10-03_filter-order.md §10), the tests cover the
- * button paths.
+ * button paths and the drag start that mounts the drag overlay.
  *
  * The pills are cut to five lines, measured on a hidden probe of the whole order
  * (jsdom lays nothing out, the tests fake that geometry, see fakeLayout).
@@ -942,10 +942,110 @@ describe("TestFilterOrderPair", () => {
   });
 });
 
-/** The arg of dt="filter-order-item", as the backend sends it */
+describe("TestFilterOrderGroup", () => {
+  it("shows the option itself on the settings page", async () => {
+    const { target } = await mountArg(makeGroupArg());
+
+    expect(pillText(target)).toEqual(["RedT4", "BlueT4", "Major", "first"]);
+  });
+
+  it("shows the translated option name, one label per option", async () => {
+    const { target } = await mountArg(makeGroupArg({ option_i18n: { RedT4: "T4 attack book", BookT4: "T4 book" } }));
+
+    expect(pillText(target)).toEqual(["T4 attack book", "BlueT4", "Major", "first"]);
+  });
+
+  it("edits no secondary option in a selected row", async () => {
+    // The option is the entry itself: changing it means adding another one
+    const { target } = await mountArg(makeGroupArg());
+    await openDialog(target);
+
+    expect(column("selected").querySelectorAll('[data-slot="select-trigger"]')).toHaveLength(0);
+  });
+
+  it("groups the unused options under their group and counts the unused ones", async () => {
+    const { target } = await mountArg(makeGroupArg({ value: ["RedT4", "BlueT3"] }));
+    await openDialog(target);
+
+    expect(groupHeaders()).toEqual(["BookT4 2/3", "BookT3 1/2", `${t.Input.FilterOrderCommands()} 1/1`]);
+    // The selected option is not offered again, the bare item comes before the
+    // optionCommand; a row of a group is the option itself, like the selected row
+    expect(columnLabels("unused")).toEqual(["SameT4", "BlueT4", "SameT3", "Major", "first"]);
+  });
+
+  it("translates an unused option through option_i18n directly", async () => {
+    const { target } = await mountArg(
+      makeGroupArg({ value: [], option_i18n: { SameT4: "Same type T4", BookT4: "T4 book" } }),
+    );
+    await openDialog(target);
+
+    expect(columnLabels("unused")).toEqual(["Same type T4", "RedT4", "BlueT4", "SameT3", "BlueT3", "Major", "first"]);
+  });
+
+  it("keeps the header of a group whose options are all selected", async () => {
+    const { target } = await mountArg(makeGroupArg({ value: ["SameT4", "RedT4", "BlueT4", "BlueT3"] }));
+    await openDialog(target);
+
+    expect(groupHeaders()).toEqual(["BookT4 0/3", "BookT3 1/2", `${t.Input.FilterOrderCommands()} 1/1`]);
+    expect(columnLabels("unused")).toEqual(["SameT3", "Major", "first"]);
+  });
+
+  it("adds an option of a group at the end of the order", async () => {
+    const { target, arg } = await mountArg(makeGroupArg({ value: [] }));
+    await openDialog(target);
+
+    rowButton("unused", t.Input.FilterOrderAdd(), "BlueT4").click();
+    await settle();
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual(["BlueT4"]);
+  });
+
+  it("adds a command as it is", async () => {
+    const { target, arg } = await mountArg(makeGroupArg({ value: [] }));
+    await openDialog(target);
+
+    rowButton("unused", t.Input.FilterOrderAdd(), "first").click();
+    await settle();
+    footerButton(t.Input.Save()).click();
+    await settle();
+
+    expect(arg.value).toEqual(["first"]);
+  });
+
+  it("keeps an unknown option and blocks saving", async () => {
+    const { target } = await mountArg(makeGroupArg({ value: ["Gone"] }));
+    await openDialog(target);
+
+    expect(columnLabels("selected")).toEqual(["Gone"]);
+    const label = selectedRows()[0].querySelector<HTMLElement>('[data-slot="filter-order-label"]')!;
+    expect(label.className).toContain("text-red");
+    expect(footerButton(t.Input.Save()).disabled).toBe(true);
+  });
+
+  it("accepts the optionCommand of the arg as legal items", async () => {
+    const { target } = await mountArg(makeGroupArg({ value: ["first"] }));
+    await openDialog(target);
+
+    expect(footerButton(t.Input.Save()).disabled).toBe(false);
+  });
+
+  it("marks a stored pair as invalid: the value holds the option itself", async () => {
+    // A value written for filter-order-pair ("UrgentCube-1:30") is not an
+    // option of the group datatype
+    const { target } = await mountArg(makeGroupArg({ value: ["BookT4-RedT4"] }));
+
+    expect(pills(target).querySelector(`[aria-label="${t.Input.FilterOrderInvalid()}"]`)).not.toBeNull();
+    await openDialog(target);
+    expect(footerButton(t.Input.Save()).disabled).toBe(true);
+  });
+});
+
+/** The arg of dt="filter-order-select", as the backend sends it */
 function makeSecondaryArg(overrides: Partial<ArgData> = {}): ArgData {
   return makeArg({
-    dt: "filter-order-item",
+    dt: "filter-order-select",
     value: ["PlateT4-gun", "Chip"],
     option: ["PlateT4", "BookT3", "Chip"],
     option_dict: { PlateT4: ["gun", "general"], BookT3: ["red", "blue"] },
@@ -961,6 +1061,21 @@ function makePairArg(overrides: Partial<ArgData> = {}): ArgData {
     option: ["UrgentCube", "ExtraCube", "Major"],
     option_dict: { UrgentCube: ["1:30", "1:45", "3"], ExtraCube: ["0:30", "1:30"] },
     option_command: ["shortest"],
+    ...overrides,
+  });
+}
+
+/** The arg of dt="filter-order-group", as the backend sends it */
+function makeGroupArg(overrides: Partial<ArgData> = {}): ArgData {
+  return makeArg({
+    dt: "filter-order-group",
+    value: ["RedT4", "BlueT4", "Major", "first"],
+    option: ["BookT4", "BookT3", "Major"],
+    option_dict: {
+      BookT4: ["SameT4", "RedT4", "BlueT4"],
+      BookT3: ["SameT3", "BlueT3"],
+    },
+    option_command: ["first"],
     ...overrides,
   });
 }
@@ -1553,6 +1668,46 @@ describe("TestFilterRegex", () => {
     expect(body(unreadable).children).toHaveLength(1 + regexLevelGaps(unreadable).length);
   });
 
+  it("shows the translated name of a command in the list", async () => {
+    const { target } = await mountArg(makeRegexArg({ option_i18n: { S9: "Series 9", reset: "Reset filter" } }));
+    await openDialog(target);
+
+    const command = regexRows()[2];
+    // The preview keeps the stored string, the first level column carries the translation
+    expect(regexPreview(command).textContent?.trim()).toBe("reset");
+    const label = command.querySelector<HTMLElement>('[data-slot="filter-regex-command-label"]');
+    expect(label).not.toBeNull();
+    expect(label!.textContent?.trim()).toBe("Reset filter");
+    expect(command.querySelector<HTMLElement>('[data-slot="filter-regex-command"]')!.getAttribute("title")).toBe(
+      "Reset filter",
+    );
+    // The command label is plain text in the inherited foreground colour (readable in the dark theme), without a pill background
+    expect(label!.className).toBe("min-w-0 flex-1 truncate text-left");
+    expect(command.querySelector<HTMLElement>('[data-slot="filter-regex-command"]')!.className).not.toContain(
+      "bg-accent",
+    );
+    // The remaining level columns keep the alignment of a readable row
+    expect(regexLevelGaps(command)).toHaveLength(2);
+    expect(regexRowTexts()).toEqual(["Series 9-DR-0.5", "Series 9-E-315", "Reset filter"]);
+    // The constructor chip shows the same translated name
+    expect(regexComposer().querySelector('[data-slot="filter-command-label"]')?.textContent?.trim()).toBe(
+      "Reset filter",
+    );
+  });
+
+  it("falls back to the stored command when it has no translation", async () => {
+    const { target } = await mountArg(makeRegexArg({ value: ["S9-DR-0.5", "reset"] }));
+    await openDialog(target);
+
+    // Without a translation the label column still renders, with the stored command
+    const command = regexRows()[1];
+    const label = command.querySelector<HTMLElement>('[data-slot="filter-regex-command-label"]');
+    expect(label).not.toBeNull();
+    expect(label!.textContent?.trim()).toBe("reset");
+    expect(regexLevelGaps(command)).toHaveLength(2);
+    expect(regexRowTexts()).toEqual(["Series 9-DR-0.5", "reset"]);
+  });
+
   it("opens a single column editor with a constructor row", async () => {
     const { target } = await mountArg(makeRegexArg());
     await openDialog(target);
@@ -2121,5 +2276,38 @@ describe("TestFilterImportExportPage", () => {
 
     // The order view keeps its margin: its footer is a sibling of the body
     expect(bodyClasses()).toContain("mb-3");
+  });
+});
+
+describe("TestFilterOrderDragOverlay", () => {
+  it("portals the drag overlay to the document root so a modal cannot cover it", async () => {
+    const { target } = await mountArg(makeArg());
+    await openDialog(target);
+
+    const row = selectedRows()[0];
+    const grip = row.querySelector<HTMLElement>(`[aria-label^="${t.Input.FilterOrderDrag()}"]`);
+    expect(grip, "no drag grip in the first row").not.toBeNull();
+
+    // MouseSensor starts the drag on mousedown, the overlay is filled once
+    // dnd-kit has measured the dragged row
+    grip!.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 10, clientY: 10 }),
+    );
+    await flushEffects();
+    await flushEffects();
+
+    expect(row.getAttribute("data-dragging")).toBe("true");
+
+    const overlay = document.body.querySelector<HTMLElement>('[data-slot="filter-drag-overlay"]');
+    expect(overlay, "no drag overlay rendered").not.toBeNull();
+    expect(overlay!.textContent?.trim()).toBe("Fleet-1");
+    // The dialog and the page column sit in stacking contexts of their own: an
+    // overlay left inside them would be painted below the dialog overlay
+    expect(dialog()!.contains(overlay)).toBe(false);
+    expect(target.contains(overlay)).toBe(false);
+    expect(overlay!.parentElement?.parentElement).toBe(document.body);
+
+    grip!.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    await flushEffects();
   });
 });
