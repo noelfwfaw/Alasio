@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import trio
 
+import alasio.deploy_dev.pack_server.publish.upload as upload_module
 import alasio.deploy_dev.pack_server.run as run_module
 from alasio.codegen.pypisite.flat.gen import STYLE_FILE
 from alasio.deploy_dev.pack_server.model import (
@@ -44,7 +45,8 @@ from alasio.testing.filesystem import fs  # noqa: F401
 from tests.deploy_dev.pack_server.conftest import BUILTIN_GITATTRIBUTES, PAGE_SHEET, use_memory_lock
 from tests.deploy_dev.pack_server.publish import conftest as publish_fixtures
 from tests.deploy_dev.pack_server.publish.conftest import (
-    AUTHOR, BRANCH, BROKEN_VALUE_CONFIG, CHANNEL, REPO, Generation, make_model, make_remote, write_text_config
+    AUTHOR, BRANCH, BROKEN_VALUE_CONFIG, CHANNEL, ENV_PREFIX, REPO, Generation, make_model, make_remote,
+    write_text_config
 )
 from tests.deploy_dev.pack_server.test_repo import make_repo, register_wheels
 from tests.deploy_dev.store.pan123webdav.fake_pan123webdav import FakePan123WebDav
@@ -103,7 +105,12 @@ def write_config(root, name=FILE, remotes=None, branch=BRANCH):
     folder.makedirs(exist_ok=True)
     model = make_model(remotes)
     model.Repo.Branch = branch
-    YamlConfig(folder.joinpath(name), model=PackRepoModel).write_data(model)
+    path = folder.joinpath(name)
+    with logger.mock_capture_writer() as capture:
+        YamlConfig(path, model=PackRepoModel).write_data(model)
+    assert capture.concat() == f"""\
+INFO | Write config {path}
+"""
 
 
 def read_config(root, name=FILE):
@@ -232,7 +239,7 @@ class TestTheClone:
 
 
 class TestPackRun:
-    """Generate then publish, for the one config the caller read."""
+    """Generate then publish, for the one config the caller read, and the upload alone."""
 
     @pytest.mark.trio
     async def test_the_two_halves_see_the_config_object(self, run_dir, credentials_env,
@@ -259,8 +266,27 @@ class TestPackRun:
 
         monkeypatch.setattr(PackRun, '_generate', checked_generate)
         monkeypatch.setattr(ChannelUpload, 'run', checked_upload)
+        publish_fixtures.prewarm_upload_runs(monkeypatch)
         config = read_config(run_dir)
-        await PackRun(config, client=credentials_env.client()).run_config()
+        with logger.mock_capture_writer() as capture:
+            await PackRun(config, client=credentials_env.client()).run_config()
+        assert capture.concat() == f"""\
+============================================= GENERATE =============================================
+INFO | GENERATE
+INFO | Config "{config.file}": the generation is done, version=aaaaaaaa
+============================================== UPLOAD ==============================================
+INFO | UPLOAD
+----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
+INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
+INFO | Update publish
+INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
+INFO |   PUT     1/3        9.00B packrepo/aaaaaaaa/full.pack
+INFO | [cos-main] {CHANNEL}: version=aaaaaaaa 3 to upload (284.00B), 0 unchanged, 0 to retire (0.00B)
+INFO |   PUT     2/3       28.00B packrepo/latest.pack  barrier
+INFO |   PUT     3/3      247.00B manifest.json  manifest
+"""
         # the generation gets the object, the publication the folder of the same
         # workspace: one file, one read
         assert seen[0] is config
@@ -273,8 +299,13 @@ class TestPackRun:
         """A config whose generation failed is reported and its mirror untouched."""
         write_config(run_dir)
         stub_generation(monkeypatch, fail=(CHANNEL,))
-        with pytest.raises(ValueError, match=f'cannot pack {CHANNEL}'):
-            await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ValueError, match=f'cannot pack {CHANNEL}'):
+                await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
+        assert capture.concat() == """\
+============================================= GENERATE =============================================
+INFO | GENERATE
+"""
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
@@ -285,9 +316,15 @@ class TestPackRun:
         and records the failure; the run must not publish with a value nobody
         wrote, so require_valid() refuses the file before the first request.
         """
+        path = run_dir.joinpath('config').joinpath(FILE)
         write_text_config(run_dir, BROKEN_VALUE_CONFIG, FILE)
-        with pytest.raises(ConfigError, match='Concurrency'):
-            await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ConfigError, match='Concurrency'):
+                await PackRun(read_config(run_dir), client=credentials_env.client()).run_config()
+        assert capture.concat() == f"""\
+WARNING | Invalid pack config value: ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.Publish[...].Concurrency`', type=<ErrorType.TYPE_MISMATCH>, loc=('Publish', 'cos-main', 'Concurrency'), ctx=ErrorCtx(expected='int', got='str'), error_value=UNSET, loc_resolved=True, error_value_resolved=False), file={path}
+INFO | Write config {path}
+"""
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
@@ -299,8 +336,12 @@ class TestPackRun:
         """
         folder = run_dir.joinpath('config')
         folder.makedirs(exist_ok=True)
-        YamlConfig(folder.joinpath(FILE), model=PackRepoModel).write_data(
-            PackRepoModel(Repo=RepoConfig(Remote='u', Author='', Repo=REPO, Branch=BRANCH)))
+        with logger.mock_capture_writer() as capture:
+            YamlConfig(folder.joinpath(FILE), model=PackRepoModel).write_data(
+                PackRepoModel(Repo=RepoConfig(Remote='u', Author='', Repo=REPO, Branch=BRANCH)))
+        assert capture.concat() == f"""\
+INFO | Write config {folder.joinpath(FILE)}
+"""
         generated = stub_generation(monkeypatch)
         # the reader refuses the empty Author, before a run is built
         with pytest.raises(ConfigError, match='Empty Author'):
@@ -325,6 +366,57 @@ Repo:
         with pytest.raises(ConfigError, match='declares Type "git"'):
             read_config(run_dir)
         assert credentials_env.objects == {}
+
+    @pytest.mark.trio
+    @pytest.mark.parametrize('remotes', [
+        {},
+        {'cos-main': make_remote(Concurrency=1)},
+    ])
+    @pytest.mark.parametrize('steps', [
+        RunSteps(action=STEP_UPLOAD),
+        RunSteps(dry_run=STEP_UPLOAD),
+    ])
+    @pytest.mark.parametrize('credentials', [False, True])
+    @pytest.mark.parametrize('workspace_exists', [False, True])
+    async def test_an_upload_without_a_barrier_is_skipped(
+            self, run_dir, fake_cos, monkeypatch, remotes, steps, credentials, workspace_exists):
+        """An upload of a workspace with no barrier logs a warning and returns None.
+
+        The step has nothing to publish until a generation writes the barrier:
+        the skip happens before the store is created, so missing credentials
+        are not a configuration error and no request is sent, even when the
+        config publishes nowhere.
+        """
+        if credentials:
+            monkeypatch.setenv(f'{ENV_PREFIX}_SECRET_ID', fake_cos.secret_id)
+            monkeypatch.setenv(f'{ENV_PREFIX}_SECRET_KEY', fake_cos.secret_key)
+        else:
+            monkeypatch.delenv(f'{ENV_PREFIX}_SECRET_ID', raising=False)
+            monkeypatch.delenv(f'{ENV_PREFIX}_SECRET_KEY', raising=False)
+        write_config(run_dir, remotes=remotes)
+        if workspace_exists:
+            workspace_of().makedirs(exist_ok=True)
+        config = read_config(run_dir)
+        created = []
+
+        def fail_create_store(*args, **kwargs):
+            created.append((args, kwargs))
+            raise AssertionError('create_store must not be called without a barrier')
+
+        monkeypatch.setattr(upload_module, 'create_store', fail_create_store)
+        with logger.mock_capture_writer() as capture:
+            result = await PackRun(config, client=fake_cos.client()).run_config(steps=steps)
+        assert result is None
+        assert created == []
+        assert fake_cos.requests == []
+        expected = f'INFO | Config "{config.file}": the generation is skipped\n'
+        if steps.plans(STEP_UPLOAD):
+            expected += (
+                f'INFO | Config "{config.file}": the upload is planned, nothing is written\n')
+        expected += (
+            f'WARNING | Config "{config.file}": the workspace holds no barrier, '
+            f'the upload is skipped\n')
+        assert capture.concat() == expected
 
 
 # one transfer in flight, so the lines of a publication come in the order of the
@@ -369,6 +461,9 @@ def real_generation(monkeypatch, mirror):
 
     monkeypatch.setattr(PackRun, '_generate', generate)
     monkeypatch.setattr(PackRun, '_plan', plan)
+    # most tests of this file assert the log of a run: the local generation is
+    # warmed in prepare(), so the completion line stays out of the capture
+    publish_fixtures.prewarm_upload_runs(monkeypatch)
 
 
 def generate_workspace(config, mirror):
@@ -464,6 +559,21 @@ INFO | Config "{config.file}": the generation is done, version={VERSION}
 """
 
 
+def generated_workspace_log(config, workspace):
+    """
+    The log of generate_workspace(), the Repo flow without the PackRun wrapper.
+
+    Args:
+        config (PackRepoConfig): The config the run read
+        workspace (PathStr): Folder of the workspace
+
+    Returns:
+        str: The log, one line per file the flow writes
+    """
+    lines = generation_log(config, workspace).splitlines()
+    return "\n".join(lines[2:-1]) + "\n"
+
+
 def generation_plan_log(config, workspace):
     """
     The log of one plan of a generation, the whole plan of Repo.
@@ -518,7 +628,10 @@ def upload_log():
 INFO | UPLOAD
 ----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
 INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   PUT     1/5      892.00B packdep/alasio/2.0.3/full.pack
 INFO |   PUT     2/5       1.09KB packdep/httpx/0.28.1/full.pack
 INFO |   PUT     3/5      761.00B packrepo/{VERSION}/full.pack
@@ -540,7 +653,10 @@ def upload_plan_log():
 INFO | UPLOAD
 ----------------------------- PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN -----------------------------
 INFO | PUBLISH LMESZINC_REPO_MASTER -> COS-MAIN
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   WOULD PUT    1/5      892.00B packdep/alasio/2.0.3/full.pack
 INFO |   WOULD PUT    2/5       1.09KB packdep/httpx/0.28.1/full.pack
 INFO |   WOULD PUT    3/5      761.00B packrepo/{VERSION}/full.pack
@@ -593,7 +709,9 @@ class TestTheFiveRuns:
         register_wheels(mirror)
         write_config(run_dir, remotes=ONE_AT_A_TIME)
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
             results = await PackRun(config, client=credentials_env.client()).run_config(
@@ -624,7 +742,9 @@ class TestTheFiveRuns:
         register_wheels(mirror)
         write_config(run_dir, remotes=ONE_AT_A_TIME)
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
         real_generation(monkeypatch, mirror)
         with logger.mock_capture_writer() as capture:
             results = await PackRun(config, client=credentials_env.client()).run_config(
@@ -755,8 +875,11 @@ def webdav_upload_log(fake_pan123):
 INFO | UPLOAD
 {header}
 INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
 WARNING | Request to "{missing}" failed (attempt 1/3): HTTPStatusError: Client error '404 Not Found' for url '{missing}'
+INFO | Update listing done
+INFO | Update sync
 INFO |   PUT     1/5      892.00B packdep/alasio/2.0.3/full.pack
 INFO |   PUT     2/5       1.09KB packdep/httpx/0.28.1/full.pack
 INFO |   PUT     3/5      761.00B packrepo/{VERSION}/full.pack
@@ -801,7 +924,10 @@ class TestWebDavWholeRun:
         monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', fake_pan123.username)
         monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', fake_pan123.password)
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
+        publish_fixtures.prewarm_upload_runs(monkeypatch)
         with logger.mock_capture_writer() as first_capture:
             [first] = await PackRun(config, client=fake_pan123.client()).run_config(
                 steps=RunSteps(action=STEP_UPLOAD))
@@ -851,8 +977,11 @@ INFO | Config "{config.file}": the generation is skipped
 INFO | UPLOAD
 ------------------------------ PUBLISH LMESZINC_REPO_MASTER -> PAN123 ------------------------------
 INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO | Update publish
+INFO | Update listing done
 INFO |   VARI                     packrepo/latest.pack  the stored object
 INFO |   VARI                     manifest.json  the stored object
+INFO | Update sync
 INFO |   VARI                     packdep/httpx/0.28.1/full.pack  the stored object
 INFO |   VARI                     packdep/alasio/2.0.3/full.pack  the stored object
 INFO |   VARI                     packrepo/{VERSION}/full.pack  the stored object
@@ -879,7 +1008,10 @@ INFO |   SAME    5/5      311.00B manifest.json  manifest
         monkeypatch.setenv(f'{WEBDAV_ENV}_USERNAME', fake_pan123.username)
         monkeypatch.setenv(f'{WEBDAV_ENV}_PASSWORD', fake_pan123.password)
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config, mirror)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
+        publish_fixtures.prewarm_upload_runs(monkeypatch)
         with logger.mock_capture_writer() as first_capture:
             [first] = await PackRun(config, client=fake_pan123.client()).run_config(
                 steps=RunSteps(action=STEP_UPLOAD))
@@ -930,8 +1062,11 @@ INFO | Config "{config.file}": the generation is skipped
 INFO | UPLOAD
 ------------------------------ PUBLISH LMESZINC_REPO_MASTER -> PAN123 ------------------------------
 INFO | PUBLISH LMESZINC_REPO_MASTER -> PAN123
+INFO | Update publish
+INFO | Update listing done
 INFO |   VARI                     packrepo/latest.pack  the stored object
 INFO |   VARI                     manifest.json  the stored object
+INFO | Update sync
 INFO |   VARI                     packdep/httpx/0.28.1/full.pack  the stored object
 INFO |   VARI                     packdep/alasio/2.0.3/full.pack  the stored object
 INFO |   VARI                     packrepo/{VERSION}/full.pack  the stored object

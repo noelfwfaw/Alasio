@@ -25,9 +25,12 @@ What the compiler reads from the project:
   primary one. A distribution whose ``[tool.uv.sources]`` entry names an index
   is read from that index only;
 - the interpreter: the running one unless the caller names another python
-  version. The lock is compiled for one platform, the platform of the machine
-  that compiles it, exactly like ``uv pip compile``: a dependency that exists
-  for one platform only is in the lock of that platform only.
+  version. The lock is compiled for one Python version (the target, CPython)
+  on the six forks of the supported systems: Windows, Linux and macOS, on x64
+  and arm64 (see alasio.deploy_dev.compile.markers). A dependency of one fork
+  only carries the system marker of its metadata; one pin per name serves
+  every fork (a name whose constraints cannot share one version fails the
+  compile).
 
 What it does not do (see doc/2026-11-16_own-uv-compile.md):
 
@@ -35,8 +38,10 @@ What it does not do (see doc/2026-11-16_own-uv-compile.md):
   constraint whose every version is an sdist fails with a message that names
   them;
 - no URL, git or local path dependency: refused rather than guessed;
-- no universal (cross platform) resolution: the lock is one platform, the
-  union of the platforms is what ``pack_deps`` decides over.
+- no universal (cross python version) resolution: the Python version is the
+  one of the target, the forks are the systems and architectures of
+  ``forks``. The lock joins the platforms of a fork in one file, see
+  ``pack_deps`` for the closure the pack channel decides over.
 
 Usage:
     from alasio.deploy_dev.compile import RequirementsCompile
@@ -65,7 +70,8 @@ from alasio.deploy.pip_download._target_python import TargetPython
 from alasio.deploy.simple_pip.parse_req import Requirements
 from alasio.deploy_dev.compile.candidates import Index
 from alasio.deploy_dev.compile.errors import CompileError
-from alasio.deploy_dev.compile.requirement import compile_environment, requirements_of_pyproject
+from alasio.deploy_dev.compile.markers import Forks, check_client_marker
+from alasio.deploy_dev.compile.requirement import requirements_of_pyproject
 from alasio.deploy_dev.compile.resolver import Resolver
 from alasio.deploy_dev.compile.writer import requirements_text
 from alasio.deploy_dev.metadata import MetadataProvider
@@ -98,6 +104,8 @@ class CompileResult(Struct):
             held the pins
         pins (Dict[str, str]): The pins, PEP 503 name -> version
         sources (Dict[str, str]): The index that serves each pin
+        markers (Dict[str, str]): The system marker text of each pin, '' when
+            the pin applies on every fork
         added (List[str]): The names that were not in the file
         removed (List[str]): The names the file had and the compile dropped
         changed (List[str]): The names whose version moved
@@ -106,6 +114,7 @@ class CompileResult(Struct):
     written: bool
     pins: Dict[str, str]
     sources: Dict[str, str]
+    markers: Dict[str, str]
     added: List[str]
     removed: List[str]
     changed: List[str]
@@ -136,7 +145,7 @@ class RequirementsCompile:
     """
 
     def __init__(self, root='', client=None, proxy='', target=None, resolution='highest',
-                 output='', header='', dest='', provider=None, entry=None):
+                 output='', header='', dest='', provider=None, entry=None, forks=None):
         """
         Args:
             root (str): Root folder of the project. Defaults to '',
@@ -162,9 +171,13 @@ class RequirementsCompile:
                 aclose()
             entry (ModEntry, optional): The declaration ``pack_deps``
                 maintains. Defaults to None, the entry of the project root
+            forks (Iterable[str] | None): Names of the forks the lock resolves
+                for, a subset of Forks.forks, e.g. ['windows_x64', 'linux_x64'].
+                Defaults to None, every fork
 
         Raises:
-            CompileError: If no project root is given or set
+            CompileError: If no project root is given or set, or a fork name is
+                not one of Forks.forks
         """
         if not root:
             if not env.PROJECT_ROOT:
@@ -177,6 +190,7 @@ class RequirementsCompile:
         self.target = target if target is not None else TargetPython()
         self.resolution = resolution
         self.header = header
+        self.forks = tuple(fork.name for fork in Forks.select(forks))
         self._output = output
         self.dest = dest or str(self.root.joinpath('temp/compile'))
         self._given_provider = provider
@@ -229,7 +243,8 @@ class RequirementsCompile:
         if entry is None:
             entry = ModEntry(self.root)
         return PackDepsManager(
-            entry=entry, client=self.client, proxy=self.proxy, provider=self.provider)
+            entry=entry, client=self.client, proxy=self.proxy, provider=self.provider,
+            forks=self.forks)
 
     def aclose(self):
         """
@@ -522,7 +537,7 @@ class RequirementsCompile:
         """
         roots = requirements_of_pyproject(
             self.data, extras=extras, all_extras=all_extras, groups=groups,
-            environment=compile_environment(self.target))
+            environments=Forks.environments(self.target, self.forks))
         if not roots:
             raise CompileError(
                 f'"{self.path_pyproject}" declares no dependency, there is nothing to compile')
@@ -535,7 +550,7 @@ class RequirementsCompile:
         # it holds answer the pack_deps of the same run
         resolver = Resolver(
             self.provider, self.indexes, self.target, existing=existing,
-            resolution=self.resolution, sources=self.sources)
+            resolution=self.resolution, sources=self.sources, forks=self.forks)
         resolution = await resolver.resolve(roots)
         text = requirements_text(
             self.name, resolution, self.indexes, header=self.header)
@@ -560,7 +575,8 @@ class RequirementsCompile:
             logger.info(f'Removed: {", ".join(removed)}')
         return CompileResult(
             path=str(self.path_requirements), written=written, pins=dict(pins),
-            sources=dict(resolution.sources), added=added, removed=removed, changed=changed)
+            sources=dict(resolution.sources), markers=dict(resolution.markers),
+            added=added, removed=removed, changed=changed)
 
     def _existing_pins(self):
         """
@@ -611,6 +627,24 @@ class RequirementsCompile:
                 f'The lock the compiler wrote does not read back as the resolution: '
                 f'missing={missing}, extra={extra}, '
                 f'wrong={[(name, pins[name], resolution.pins[name]) for name in wrong]}')
+        read = Requirements(text)
+        read_markers = {
+            canonicalize_name(spec.name): spec.marker
+            for spec in read.specs if spec.pin_version is not None
+        }
+        markers = {name: resolution.markers.get(name, '') for name in resolution.pins}
+        if read_markers != markers:
+            wrong = sorted(name for name in markers if read_markers.get(name) != markers[name])
+            raise CompileError(
+                f'The lock the compiler wrote does not read back as the resolution: the '
+                f'marker of {wrong} is not the marker of the resolution')
+        for name, marker in sorted(markers.items()):
+            try:
+                check_client_marker(marker)
+            except CompileError as e:
+                raise CompileError(
+                    f'The marker of "{name}" in the lock cannot be evaluated by the client: {e}'
+                ) from None
 
     def _write(self, text):
         """

@@ -15,7 +15,7 @@ from alasio.deploy_dev.pack_server import model
 from alasio.deploy_dev.pack_server.gate import RunDirError, check_run_dir
 from alasio.deploy_dev.pack_server.model import (
     STEP_GENERATE, STEP_UPLOAD, STEPS, ConfigError, EnvConfig, LookbackConfig, PackRepoConfig, PackRepoModel,
-    RepoConfig, RunSteps, require_formatted, require_valid
+    RepoConfig, RunSteps, WheelConfig, require_formatted, require_valid
 )
 from alasio.ext import env
 from alasio.ext.file.yamlconfig import ANY_KEY, build_help_map
@@ -88,6 +88,10 @@ def iter_help_line(help_map=None):
     for path, help_text in help_map.items():
         if help_text is None or ANY_KEY in path:
             continue
+        if len(path) > 1 and path[0] == 'Publish':
+            # a remote key of the empty default map: the ANY_KEY entries and
+            # the tag value branches of the remote union
+            continue
         yield from ([help_text] if isinstance(help_text, str) else help_text)
 
 
@@ -154,6 +158,27 @@ class TestLookbackConfig:
         first.AdditionalCommit.append('abc')
         assert LookbackConfig().AdditionalCommit == []
 
+    @pytest.mark.parametrize('field', [
+        'MaxCommitCount',
+        'MaxCommitDay',
+        'MaxTagCount',
+        'MaxTagDay',
+    ])
+    def test_a_negative_bound_is_refused(self, field):
+        """A negative bound would silently give an empty window, so the model refuses it."""
+        with pytest.raises(msgspec.ValidationError):
+            msgspec.convert({field: -1}, type=LookbackConfig)
+
+    @pytest.mark.parametrize('field', [
+        'MaxCommitCount',
+        'MaxCommitDay',
+        'MaxTagCount',
+        'MaxTagDay',
+    ])
+    def test_zero_is_allowed(self, field):
+        """Zero means no limit, a value the model accepts."""
+        assert getattr(msgspec.convert({field: 0}, type=LookbackConfig), field) == 0
+
 
 class TestEnvConfig:
     """The environment of the machine the pack server runs on."""
@@ -161,6 +186,92 @@ class TestEnvConfig:
     def test_default(self):
         """No proxy by default: the downloads of the server go out directly."""
         assert EnvConfig().Proxy == ''
+
+
+class TestWheelConfig:
+    """The wheels of the provided pins the pack server downloads."""
+
+    def test_default(self):
+        """No filter by default: every wheel of a version is downloaded."""
+        wheel = WheelConfig()
+        assert wheel.Python == []
+        assert wheel.System == []
+
+    def test_default_not_shared(self):
+        """The default lists are not shared among instances."""
+        first = WheelConfig()
+        first.Python.append('cp38')
+        first.System.append('windows_x64')
+        assert WheelConfig().Python == []
+        assert WheelConfig().System == []
+
+    def test_valid_values(self):
+        """The supported Python versions and systems are read from the config."""
+        config = PackRepoConfig.from_source(b"""\
+Type: pack
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+Wheel:
+  Python:
+    - cp38
+    - cp39
+    - cp314
+    - cp314t
+  System:
+    - windows_x64
+""")
+        assert config.data.Wheel.Python == ['cp38', 'cp39', 'cp314', 'cp314t']
+        assert config.data.Wheel.System == ['windows_x64']
+
+    @pytest.mark.parametrize('field, value', [
+        ('Python', 'cp37'),
+        ('Python', 'cp38t'),
+        ('Python', 'cp316'),
+        ('System', 'windows'),
+        ('System', 'linux'),
+    ])
+    def test_invalid_values(self, field, value):
+        """An unknown version or system is refused by the model validation."""
+        source = f"""\
+Type: pack
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+Wheel:
+  {field}:
+    - {value}
+""".encode('utf-8')
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig.from_source(source)
+        error, = config.errors
+        assert error.loc == ('Wheel', field, 0)
+        assert error.type is ErrorType.INVALID_ENUM_VALUE
+        assert capture.concat() == f'WARNING | Invalid pack config value: {error}, file=<config>\n'
+        with pytest.raises(ConfigError, match=value):
+            require_valid(config)
+
+    @pytest.mark.parametrize('tag', [
+        'cp38', 'cp39', 'cp310', 'cp311', 'cp312', 'cp313', 'cp314', 'cp315',
+        'cp313t', 'cp314t', 'cp315t',
+    ])
+    def test_every_supported_python_tag(self, tag):
+        """The model constraints accept every supported Python version tag."""
+        wheel = msgspec.convert({'Python': [tag]}, type=WheelConfig)
+        assert wheel.Python == [tag]
+
+    @pytest.mark.parametrize('system', [
+        'windows_x64', 'windows_arm64', 'linux_x64',
+        'linux_arm64', 'darwin_x64', 'darwin_arm64',
+    ])
+    def test_every_supported_system(self, system):
+        """The model constraints accept every supported system."""
+        wheel = msgspec.convert({'System': [system]}, type=WheelConfig)
+        assert wheel.System == [system]
 
 
 class TestPackRepoModel:
@@ -173,6 +284,7 @@ class TestPackRepoModel:
         assert model.Lookback == LookbackConfig()
         assert model.Env == EnvConfig()
         assert model.Env.Proxy == ''
+        assert model.Wheel == WheelConfig()
 
     def test_no_python_deps_group(self):
         """The python dependencies are declared by the mod entry, not by the config."""
@@ -257,14 +369,18 @@ INFO | Write config {run_dir}/config/template.yaml
         """A template that is not up to date, e.g. an edit of the operator, is replaced."""
         file = f'{run_dir}/config/{PackRepoConfig.TEMPLATE_FILE}'
         fs.create_file(file, contents='Repo:\n  Author: LmeSzinc\n')
-        assert PackRepoConfig.write_template() is True
+        with logger.mock_capture_writer() as capture:
+            assert PackRepoConfig.write_template() is True
+        assert capture.concat() == f'INFO | Write config {run_dir}/config/template.yaml\n'
         assert read_config(file) == msgspec.to_builtins(PackRepoModel())
 
     def test_write_template_bad_encoding(self, fs, run_dir):
         """A template that is not valid utf-8 is replaced, the file is generated again."""
         file = f'{run_dir}/config/{PackRepoConfig.TEMPLATE_FILE}'
         fs.create_file(file, contents=b'\xff\xff\xff\xff')
-        assert PackRepoConfig.write_template() is True
+        with logger.mock_capture_writer() as capture:
+            assert PackRepoConfig.write_template() is True
+        assert capture.concat() == f'INFO | Write config {run_dir}/config/template.yaml\n'
         assert read_config(file) == msgspec.to_builtins(PackRepoModel())
 
     def test_read_values(self, fs, run_dir):
@@ -339,11 +455,13 @@ Publishh:
     Bucket: alasio-1250000000
     Region: ap-guangzhou
 """
-        config = PackRepoConfig.from_source(content.encode(), '.github/packconfig.yml')
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig.from_source(content.encode(), '.github/packconfig.yml')
         assert config.data.Publish == {}
         assert len(config.errors) == 1
         error, = config.errors
         assert error.type is ErrorType.UNKNOWN_FIELD
+        assert capture.concat() == f'WARNING | Invalid pack config value: {error}, file=.github/packconfig.yml\n'
         assert error.loc == ('Publishh',)
         with pytest.raises(ConfigError, match='Publishh'):
             require_valid(config)
@@ -413,6 +531,29 @@ INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript.yaml
         assert error.type is ErrorType.INVALID_ENUM_VALUE
         assert error.loc == ('Lookback', 'Parent')
         assert config.data.Lookback.Parent == 'parent-all'
+
+    @pytest.mark.parametrize('field, default', [
+        ('MaxCommitCount', 0),
+        ('MaxCommitDay', 90),
+        ('MaxTagCount', 0),
+        ('MaxTagDay', 365),
+    ])
+    def test_a_negative_lookback_bound_is_refused(self, fs, run_dir, field, default):
+        """A negative Lookback bound falls back and require_valid() refuses it."""
+        fs.create_file(config_file(run_dir), contents=f"""\
+Repo:
+  Remote: https://github.com/LmeSzinc/AzurLaneAutoScript
+  Author: LmeSzinc
+  Repo: AzurLaneAutoScript
+  Branch: master
+Lookback:
+  {field}: -1
+""")
+        with logger.mock_capture_writer():
+            config = PackRepoConfig(FILE)
+        assert getattr(config.data.Lookback, field) == default
+        with pytest.raises(ConfigError, match=field):
+            require_valid(config)
 
     def test_read_valid_file_keeps_content(self, fs, run_dir):
         """A valid file is not written back, the comments are added only when needed."""
@@ -526,7 +667,9 @@ Publish:
     Driver: webdav
     # Concurrent transfers in flight to the origin of this remote, 1 to 16
     # Past 16 the queue only moves into the connection pool, the uplink is the limit
-    Concurrency: 8
+    # For 123pan WebDAV, changing this is not recommended: the real concurrency is
+    # limited by the server-side concurrency limit of the 123pan service
+    Concurrency: 10
     # Retire grace of this remote in seconds
     # A generation the mirror no longer serves is kept for this long after the
     # generation replacing it was published, so a client that read the old

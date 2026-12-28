@@ -136,6 +136,18 @@ ConfigTypeField = Annotated[ConfigType, Meta(extra={"help": [
     "A file without this key is a pack config, the git server requires the key",
 ]})]
 
+# The Python versions and systems the Wheel filter accepts, from the tags of
+# the compile: CPython 3.8 to 3.15, the free-threaded builds from 3.13, and
+# the six forks of alasio.deploy_dev.compile.markers
+WheelPython = Literal[
+    'cp38', 'cp39', 'cp310', 'cp311', 'cp312', 'cp313', 'cp314', 'cp315',
+    'cp313t', 'cp314t', 'cp315t',
+]
+WheelSystem = Literal[
+    'windows_x64', 'windows_arm64', 'linux_x64',
+    'linux_arm64', 'darwin_x64', 'darwin_arm64',
+]
+
 
 class ConfigError(Exception):
     """
@@ -398,16 +410,16 @@ class LookbackConfig(Struct, forbid_unknown_fields=True):
     Generate update packs from lookback commits to latest commit.
     The strictest restriction below will be followed
     """
-    MaxCommitCount: Annotated[int, Meta(extra={"help": [
+    MaxCommitCount: Annotated[int, Meta(ge=0, extra={"help": [
         "Lookback commits with maximum count, 0 for no limit, example: 0",
     ]})] = 0
-    MaxCommitDay: Annotated[int, Meta(extra={"help": [
+    MaxCommitDay: Annotated[int, Meta(ge=0, extra={"help": [
         "Lookback commits before X days at maximum, 0 for no limit, example: 90",
     ]})] = 90
-    MaxTagCount: Annotated[int, Meta(extra={"help": [
+    MaxTagCount: Annotated[int, Meta(ge=0, extra={"help": [
         "Lookback tags with maximum count, 0 for no limit, example: 0",
     ]})] = 0
-    MaxTagDay: Annotated[int, Meta(extra={"help": [
+    MaxTagDay: Annotated[int, Meta(ge=0, extra={"help": [
         "Lookback tags before X days at maximum, 0 for no limit, example: 365",
     ]})] = 365
     Parent: Annotated[Literal['parent-0', 'parent-all'], Meta(extra={"help": [
@@ -453,11 +465,32 @@ class EnvConfig(Struct, forbid_unknown_fields=True):
     ]})] = ""
 
 
+class WheelConfig(Struct, forbid_unknown_fields=True):
+    """
+    The wheels of the provided pins the pack server downloads and publishes
+
+    An empty list leaves that dimension unrestricted: both lists empty downloads
+    every wheel of a version, the default of the pack server.
+    """
+    Python: Annotated[List[WheelPython], Meta(extra={"help": [
+        "Python versions of the wheels to download, [] for every version",
+        "Supported: 'cp38' to 'cp315' and the free-threaded 'cp313t' to 'cp315t'",
+        "Example: ['cp38', 'cp39', 'cp314', 'cp314t']",
+        "A wheel of a pure python package is downloaded for every Python version",
+    ]})] = field(default_factory=list)
+    System: Annotated[List[WheelSystem], Meta(extra={"help": [
+        "Systems of the wheels to download, [] for every system",
+        "Supported: windows_x64, windows_arm64, linux_x64, linux_arm64, darwin_x64, darwin_arm64",
+        "Example: ['windows_x64', 'linux_x64']",
+        "A pure python wheel is downloaded for every system",
+    ]})] = field(default_factory=list)
+
+
 class RemoteBase(Struct, forbid_unknown_fields=True):
     """
     The publish settings every remote has, whatever its driver
     """
-    Concurrency: Annotated[int, Meta(extra={"help": [
+    Concurrency: Annotated[int, Meta(ge=1, le=16, extra={"help": [
         "Concurrent transfers in flight to the origin of this remote, 1 to 16",
         "Past 16 the queue only moves into the connection pool, the uplink is the limit",
     ]})] = 8
@@ -510,7 +543,17 @@ class WebDavRemote(RemoteBase, tag='webdav', tag_field='Driver'):
     ALASIO_123PAN_WEBDAV). DirectBaseUrl enables the public direct-link channel of
     the skip proof; it is optional: '' keeps every proof on the WebDAV digest
     (slower, the publication still works).
+
+    Concurrency defaults to 10, above the sum of the get (5), upload (2) and
+    mkcol (2) operation limits of the WebDAV channel: the proofs, uploads and
+    MKCOLs of a publication do not queue on the channel-wide limiter itself.
     """
+    Concurrency: Annotated[int, Meta(ge=1, le=16, extra={"help": [
+        "Concurrent transfers in flight to the origin of this remote, 1 to 16",
+        "Past 16 the queue only moves into the connection pool, the uplink is the limit",
+        "For 123pan WebDAV, changing this is not recommended: the real concurrency is",
+        "limited by the server-side concurrency limit of the 123pan service",
+    ]})] = 10
     BaseUrl: Annotated[str, Meta(extra={"help": [
         "URL of the collection that holds the workspaces, no trailing slash",
         "The object URL is {BaseUrl}/{workspace}/{relative path}",
@@ -525,7 +568,7 @@ class WebDavRemote(RemoteBase, tag='webdav', tag_field='Driver'):
         "Must include the uid and the extra pack/ collection below BaseUrl",
         "Must be http(s) and carry no query, fragment or credentials",
     ]})] = ""
-    ReadbackConcurrency: Annotated[int, Meta(extra={"help": [
+    ReadbackConcurrency: Annotated[int, Meta(ge=1, le=16, extra={"help": [
         "Concurrent direct-link readbacks in flight to the CDN, 1 to 16",
         "Separate from Concurrency: the CDN is another host with its own budget",
         "Only used when DirectBaseUrl enables the direct-link channel",
@@ -589,6 +632,7 @@ class PackRepoModel(Struct, forbid_unknown_fields=True):
     Repo: RepoConfig = field(default_factory=RepoConfig)
     Lookback: LookbackConfig = field(default_factory=LookbackConfig)
     Env: EnvConfig = field(default_factory=EnvConfig)
+    Wheel: WheelConfig = field(default_factory=WheelConfig)
     Publish: Annotated[Dict[str, RemoteConfig], Meta(extra={"help": [
         "Static hosts to publish this repo to, keyed by a name of your choice",
         "Each key creates one independent mirror with its own settings",

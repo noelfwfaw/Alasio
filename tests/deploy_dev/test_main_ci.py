@@ -3,6 +3,7 @@ Tests for the CI entry: its own parser, the three required paths, the read-only
 git repo of the checkout, and the run with outputs under the work directory.
 """
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -187,10 +188,19 @@ class TestRepoRelativePath:
         file = os.path.join(repo, 'config', 'pack.yaml')
         assert ci_module._repo_relative_path(file, repo) == 'config/pack.yaml'
 
-    def test_escape_is_not_found_in_tree(self):
-        """A path escaping the repo is not resolved locally, the tree does not hold it."""
+    def test_absolute_outside(self):
+        """An absolute path outside the repo is refused before the tree is asked."""
+        repo = os.path.abspath('repo')
+        file = os.path.join(os.path.dirname(repo), 'pack.yaml')
+        with pytest.raises(ConfigError) as e:
+            ci_module._repo_relative_path(file, repo)
+        assert str(e.value) == (
+            f'Config file "{file}" is not inside the repository "{repo}"')
+
+    def test_escape_is_refused(self):
+        """A relative path escaping the repo is refused before the tree is asked."""
         repo = make_repo()
-        with pytest.raises(ConfigError, match='does not exist at commit c1'):
+        with pytest.raises(ConfigError, match='is not inside the repository'):
             ci_module._load_config_from_repo(repo, '../pack.yaml', '/repo')
 
 
@@ -228,6 +238,43 @@ class TestLoadConfigFromRepo:
         repo = make_repo()
         with pytest.raises(ConfigError, match='does not exist at commit c1'):
             ci_module._load_config_from_repo(repo, '.github/none.yaml', '/repo')
+
+    def test_symlink_file_is_refused(self, monkeypatch):
+        """A config path that is a symlink is refused, its blob is a link target."""
+        repo = make_repo()
+        real = repo.get_file
+
+        def get_file(commit, path):
+            entry = real(commit, path)
+            if commit == 'c1' and path == '.github/pack.yaml':
+                return SimpleNamespace(sha1=entry.sha1, mode=b'120000', path=path)
+            return entry
+
+        monkeypatch.setattr(repo, 'get_file', get_file)
+        with pytest.raises(ConfigError) as e:
+            ci_module._load_config_from_repo(repo, '.github/pack.yaml', '/repo')
+        assert str(e.value) == (
+            'Config file ".github/pack.yaml" at commit c1 is a symlink, not a file')
+
+    def test_symlink_file_at_explicit_commit_is_refused(self, monkeypatch):
+        """A symlink at the commit given is refused too."""
+        repo = make_repo()
+        repo.register_commit('c2', parents=['c1'], tree='tree2', author_time=200)
+        repo.register_file('c2', '.github/pack.yaml', b'.github/git.yaml')
+        real = repo.get_file
+
+        def get_file(commit, path):
+            entry = real(commit, path)
+            if commit == 'c2' and path == '.github/pack.yaml':
+                return SimpleNamespace(sha1=entry.sha1, mode=b'120000', path=path)
+            return entry
+
+        monkeypatch.setattr(repo, 'get_file', get_file)
+        with pytest.raises(ConfigError) as e:
+            ci_module._load_config_from_repo(
+                repo, '.github/pack.yaml', '/repo', commit='c2')
+        assert str(e.value) == (
+            'Config file ".github/pack.yaml" at commit c2 is a symlink, not a file')
 
     def test_explicit_commit_overrides_head(self):
         """The config is read from the commit given, not always from HEAD."""
@@ -489,10 +536,12 @@ def ci_env(fs, monkeypatch):
     monkeypatch.setattr(env, 'PROJECT_ROOT', PathStr.new(''))
     use_memory_lock(monkeypatch)
     FakeRunner.calls = []
+    original_traceback_locals = logger.show_traceback_locals
     repo = FakeRepoCI('/repo')
     monkeypatch.setattr(ci_module, 'GitRepoCI', lambda path: repo)
     monkeypatch.setattr(ci_module, 'SERVERS', {'pack': (object, FakeRunner)})
-    return repo
+    yield repo
+    logger.mute_traceback_locals(not original_traceback_locals)
 
 
 class TestCheckTags:
@@ -817,6 +866,24 @@ class TestMain:
                 ci_module.main(PATHS)
         assert e.value.code == 1
         assert capture.fd.any_contains('network down')
+
+    def test_runtime_error_hides_traceback_locals(self, ci_env, monkeypatch):
+        """CI logs are public: a runtime failure does not print traceback locals."""
+        secret = 'DUMMY_COS_SECRET_KEY_ABCDEFGHIJKLMNOP'
+
+        async def fail(self, steps=None):
+            secret_key = secret
+            raise RuntimeError('network down')
+
+        monkeypatch.setattr(FakeRunner, 'run_config', fail)
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(SystemExit) as e:
+                ci_module.main(PATHS)
+        assert e.value.code == 1
+        assert capture.fd.any_contains('network down')
+        assert capture.fd.any_contains('RuntimeError: network down')
+        assert not capture.fd.any_contains(secret)
+        assert not capture.backend.any_contains(secret)
 
 
 class TestTriggerCommitGuard:

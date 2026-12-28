@@ -83,29 +83,34 @@ export type ArgData = {
   layout?: "hori" | "vert" | "vert-rev" | "desc";
   /**
    * Width of the frontend input, relative to one input box width (1 = one
-   * input box). Only dt="secondary-select" validates and reads it as the two
-   * popup columns: `{ group: 0.65, option: 1 }` by default, or a single number
-   * for the option column. Other datatypes pass it through untouched.
+   * input box). Only dt="secondary-select" and dt="secondary-select-compact"
+   * validate and read it as the two popup columns: `{ group: 0.65, option: 1 }`
+   * by default, or a single number for the option column. Other datatypes pass
+   * it through untouched.
    */
   width?: any;
 
   option?: any[];
   /**
-   * Groups of options if arg is `dt=secondary-select`, might be
+   * Groups of options if arg is `dt=secondary-select` or
+   * `dt=secondary-select-compact`, might be
    * `{chapter1: [1-1, 1-2], chapter2: [2-1, 2-2]}`
    * The group is only a navigation aid of the frontend, the value stores the
    * option only
    *
-   * Secondary options of an item if arg is `dt=filter-order-select` or
-   * `dt=filter-order-pair`, might be
+   * Secondary options of an item if arg is `dt=filter-order-select`,
+   * `dt=filter-order-select-group` or `dt=filter-order-pair`, might be
    * `{PlateT4: [gun, general], BookT3: [red, blue]}`. An item of the value then
    * carries one of its own secondary options as `item-option` (`PlateT4-gun`),
    * an item without an entry here is stored as itself (`Chip`)
-   *
-   * Groups and their options if arg is `dt=filter-order-group`: the option is
-   * the value itself (`red`), and options are unique across groups.
    */
   option_dict?: Record<string, any[]>;
+  /**
+   * Display groups of `dt=filter-order-select-group` (group to primary items)
+   * or `dt=filter-order-group` (group to options): the group name only orders
+   * and labels the unused column of the editor, it never enters the value.
+   */
+  option_group?: Record<string, any[]>;
   /**
    * Built-in commands of a `dt=filter-order-pair` or `dt=filter-order-group`
    * value: entries that carry no item at all and turn into a concrete behaviour
@@ -256,6 +261,65 @@ export function getAdvancedLevel(arg: ArgData): 0 | 1 | 2 {
 export function isArgModified(arg: ArgData): boolean {
   if (!("default" in arg)) return false;
   return !isDeepEqual(arg.value, arg.default);
+}
+
+/**
+ * Whether a group holds a row the user changed away from its default.
+ *
+ * Only a row of level 1 carries a default; a row without one has nothing to
+ * compare against and is never treated as changed. Used for the summary row of
+ * a dashboard group: the row shows the args of the group, so it shows while
+ * one of them differs from its default.
+ *
+ * @param group Args of the group, the meta rows (_info) are skipped
+ * @returns True when any arg of the group carries a default and differs from it
+ */
+export function isGroupModified(group: Record<string, ArgData>): boolean {
+  return Object.entries(group).some(([key, arg]) => !key.startsWith("_") && isArgModified(arg));
+}
+
+/**
+ * Whether the card shows nothing at all while its advanced settings are closed.
+ *
+ * A card that would only show a folded bar instead of the card: every row is
+ * behind the toggle, a changed level 1 row keeps its card normal so a change
+ * the user made never disappears into the toggle. An empty or all-hidden group
+ * is not content.
+ *
+ * The summary row of a dashboard group is its only row, the generated `_info`
+ * row carries the level of the group.
+ *
+ * A card with a Scheduler group is never folded: its header holds Enable and
+ * NextRun, which are running state, not advanced settings.
+ *
+ * @param cardData Card data of the ConfigArg topic, undefined for a card of
+ *     another nav
+ * @returns True when the card holds advanced content only
+ */
+export function cardIsFullyAdvanced(cardData: CardData | undefined): boolean {
+  if (!cardData) return false;
+  if (cardData.Scheduler) return false;
+  let hasAdvanced = false;
+  let hasVisibleContent = false;
+  for (const [groupKey, group] of Object.entries(cardData)) {
+    if (groupKey === "_info") continue;
+    const groupData = group as Record<string, ArgData>;
+    const info = groupData._info as ArgData | undefined;
+    if (info?.dashboard) {
+      // the summary row of a dashboard group is the only row it shows
+      const level = getAdvancedLevel(info);
+      if (level > 0) hasAdvanced = true;
+      if (level === 0 || (level === 1 && isGroupModified(groupData))) hasVisibleContent = true;
+      continue;
+    }
+    for (const [argKey, arg] of Object.entries(groupData)) {
+      if (argKey.startsWith("_")) continue;
+      const level = getAdvancedLevel(arg);
+      if (level > 0) hasAdvanced = true;
+      if (level === 0 || (level === 1 && isArgModified(arg))) hasVisibleContent = true;
+    }
+  }
+  return hasAdvanced && !hasVisibleContent;
 }
 
 /**

@@ -9,6 +9,7 @@ path above its line. The model says what a node is, the text only says where
 its line is.
 """
 
+from os.path import abspath
 from typing import Dict, List, Optional, Tuple, Union
 
 import msgspec
@@ -19,6 +20,8 @@ from alasio.ext.file.yamlconfig import (
     ANY_KEY, YamlConfig, build_help_map, insert_comments, insert_comments_iter, iter_yaml_rows, resolve_help
 )
 from alasio.ext.file.yamlfile import yaml_dumps, yaml_loads
+from alasio.ext.path import PathStr
+from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
 
 
@@ -186,7 +189,12 @@ class TestBuildHelpMap:
         }
 
     def test_union_variants_share_the_level(self):
-        """Every variant of a union writes the same level, their fields are one set."""
+        """Every tagged union writes the fallback fields and a branch per tag value.
+
+        The variant branches are siblings of ANY_KEY at the same level, so the
+        hierarchy of the map is the hierarchy of the document; the fields of
+        every variant stay under ANY_KEY as the fallback.
+        """
 
         class Model(Struct):
             Remotes: Annotated[List[Union[Cos, WebDav]], help_of('the remotes')] = \
@@ -198,6 +206,55 @@ class TestBuildHelpMap:
             ('Remotes', ANY_KEY, 'Driver'): 'Driver selects the variant of this entry',
             ('Remotes', ANY_KEY, 'Bucket'): 'cos bucket',
             ('Remotes', ANY_KEY, 'BaseUrl'): 'webdav url',
+            ('Remotes', 'cos'): None,
+            ('Remotes', 'cos', 'Driver'): 'Driver selects the variant of this entry',
+            ('Remotes', 'cos', 'Bucket'): 'cos bucket',
+            ('Remotes', 'webdav'): None,
+            ('Remotes', 'webdav', 'Driver'): 'Driver selects the variant of this entry',
+            ('Remotes', 'webdav', 'BaseUrl'): 'webdav url',
+        }
+
+    def test_a_tagged_union_mixed_with_other_types(self):
+        """A union may mix the tagged structs with a type that has no fields."""
+
+        class Model(Struct):
+            Remotes: Annotated[Dict[str, Union[Cos, WebDav, int]], help_of('the remotes')] = \
+                msgspec.field(default_factory=dict)
+
+        assert build_help_map(Model) == {
+            ('Remotes',): 'the remotes',
+            ('Remotes', ANY_KEY): None,
+            ('Remotes', ANY_KEY, 'Driver'): 'Driver selects the variant of this entry',
+            ('Remotes', ANY_KEY, 'Bucket'): 'cos bucket',
+            ('Remotes', ANY_KEY, 'BaseUrl'): 'webdav url',
+            ('Remotes', 'cos'): None,
+            ('Remotes', 'cos', 'Driver'): 'Driver selects the variant of this entry',
+            ('Remotes', 'cos', 'Bucket'): 'cos bucket',
+            ('Remotes', 'webdav'): None,
+            ('Remotes', 'webdav', 'Driver'): 'Driver selects the variant of this entry',
+            ('Remotes', 'webdav', 'BaseUrl'): 'webdav url',
+        }
+
+    def test_a_map_of_a_map_of_a_union(self):
+        """A nested map keeps its ANY_KEY level, the tag branches stay siblings of it."""
+
+        class Model(Struct):
+            nested: Annotated[Dict[str, Dict[str, Union[Cos, WebDav]]], help_of('the nested maps')] = \
+                msgspec.field(default_factory=dict)
+
+        assert build_help_map(Model) == {
+            ('nested',): 'the nested maps',
+            ('nested', ANY_KEY): None,
+            ('nested', ANY_KEY, ANY_KEY): None,
+            ('nested', ANY_KEY, ANY_KEY, 'Driver'): 'Driver selects the variant of this entry',
+            ('nested', ANY_KEY, ANY_KEY, 'Bucket'): 'cos bucket',
+            ('nested', ANY_KEY, ANY_KEY, 'BaseUrl'): 'webdav url',
+            ('nested', ANY_KEY, 'cos'): None,
+            ('nested', ANY_KEY, 'cos', 'Driver'): 'Driver selects the variant of this entry',
+            ('nested', ANY_KEY, 'cos', 'Bucket'): 'cos bucket',
+            ('nested', ANY_KEY, 'webdav'): None,
+            ('nested', ANY_KEY, 'webdav', 'Driver'): 'Driver selects the variant of this entry',
+            ('nested', ANY_KEY, 'webdav', 'BaseUrl'): 'webdav url',
         }
 
     def test_a_map_of_a_map(self):
@@ -271,8 +328,8 @@ port: 8080
 name: server
 """))
         assert rows == [
-            (('port',), 'port: 8080'),
-            (('name',), 'name: server'),
+            (('port',), 'port: 8080', '8080'),
+            (('name',), 'name: server', 'server'),
         ]
 
     def test_nested(self):
@@ -281,8 +338,8 @@ outer:
   port: 8080
 """))
         assert rows == [
-            (('outer',), 'outer:'),
-            (('outer', 'port'), '  port: 8080'),
+            (('outer',), 'outer:', ''),
+            (('outer', 'port'), '  port: 8080', '8080'),
         ]
 
     def test_same_key_different_levels(self):
@@ -292,9 +349,9 @@ inner:
   port: 2
 """))
         assert rows == [
-            (('port',), 'port: 1'),
-            (('inner',), 'inner:'),
-            (('inner', 'port'), '  port: 2'),
+            (('port',), 'port: 1', '1'),
+            (('inner',), 'inner:', ''),
+            (('inner', 'port'), '  port: 2', '2'),
         ]
 
     def test_block_scalar_content(self):
@@ -305,10 +362,10 @@ desc: |-
 port: 8080
 """))
         assert rows == [
-            (('desc',), 'desc: |-'),
-            (None, '  line1'),
-            (None, '  line2'),
-            (('port',), 'port: 8080'),
+            (('desc',), 'desc: |-', '|-'),
+            (None, '  line1', ''),
+            (None, '  line2', ''),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_block_scalar_with_an_indent_indicator(self):
@@ -318,9 +375,9 @@ desc: |2-
 port: 8080
 """))
         assert rows == [
-            (('desc',), 'desc: |2-'),
-            (None, '    a: b'),
-            (('port',), 'port: 8080'),
+            (('desc',), 'desc: |2-', '|2-'),
+            (None, '    a: b', ''),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_comment_and_empty_line(self):
@@ -330,9 +387,9 @@ port: 8080
 port: 8080
 """))
         assert rows == [
-            (None, '# comment'),
-            (None, ''),
-            (('port',), 'port: 8080'),
+            (None, '# comment', ''),
+            (None, '', ''),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_sequence_of_mappings(self):
@@ -343,10 +400,10 @@ items:
 - name: b
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (('items', ANY_KEY, 'name'), '- name: a'),
-            (('items', ANY_KEY, 'port'), '  port: 8080'),
-            (('items', ANY_KEY, 'name'), '- name: b'),
+            (('items',), 'items:', ''),
+            (('items', ANY_KEY, 'name'), '- name: a', 'a'),
+            (('items', ANY_KEY, 'port'), '  port: 8080', '8080'),
+            (('items', ANY_KEY, 'name'), '- name: b', 'b'),
         ]
 
     def test_sequence_of_scalars(self):
@@ -357,10 +414,10 @@ names:
 port: 8080
 """))
         assert rows == [
-            (('names',), 'names:'),
-            (None, '- master'),
-            (None, '- dev'),
-            (('port',), 'port: 8080'),
+            (('names',), 'names:', ''),
+            (None, '- master', ''),
+            (None, '- dev', ''),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_sequence_indented_under_its_key(self):
@@ -370,9 +427,9 @@ items:
     port: 8080
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (('items', ANY_KEY, 'name'), '  - name: a'),
-            (('items', ANY_KEY, 'port'), '    port: 8080'),
+            (('items',), 'items:', ''),
+            (('items', ANY_KEY, 'name'), '  - name: a', 'a'),
+            (('items', ANY_KEY, 'port'), '    port: 8080', '8080'),
         ]
 
     def test_sequence_inside_an_element(self):
@@ -385,12 +442,12 @@ items:
 - name: b
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (('items', ANY_KEY, 'name'), '- name: a'),
-            (('items', ANY_KEY, 'tags'), '  tags:'),
-            (None, '  - x'),
-            (None, '  - y'),
-            (('items', ANY_KEY, 'name'), '- name: b'),
+            (('items',), 'items:', ''),
+            (('items', ANY_KEY, 'name'), '- name: a', 'a'),
+            (('items', ANY_KEY, 'tags'), '  tags:', ''),
+            (None, '  - x', ''),
+            (None, '  - y', ''),
+            (('items', ANY_KEY, 'name'), '- name: b', 'b'),
         ]
 
     def test_nested_sequence(self):
@@ -400,9 +457,9 @@ items:
   - name: b
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (('items', ANY_KEY, ANY_KEY, 'name'), '- - name: a'),
-            (('items', ANY_KEY, ANY_KEY, 'name'), '  - name: b'),
+            (('items',), 'items:', ''),
+            (('items', ANY_KEY, ANY_KEY, 'name'), '- - name: a', 'a'),
+            (('items', ANY_KEY, ANY_KEY, 'name'), '  - name: b', 'b'),
         ]
 
     def test_block_scalar_element(self):
@@ -415,11 +472,11 @@ items:
 port: 8080
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (None, '- |-'),
-            (None, '  a: b'),
-            (None, '  c: d'),
-            (('port',), 'port: 8080'),
+            (('items',), 'items:', ''),
+            (None, '- |-', ''),
+            (None, '  a: b', ''),
+            (None, '  c: d', ''),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_lone_dash(self):
@@ -430,10 +487,10 @@ items:
 port: 8080
 """))
         assert rows == [
-            (('items',), 'items:'),
-            (None, '-'),
-            (('items', ANY_KEY, 'name'), '  name: a'),
-            (('port',), 'port: 8080'),
+            (('items',), 'items:', ''),
+            (None, '-', ''),
+            (('items', ANY_KEY, 'name'), '  name: a', 'a'),
+            (('port',), 'port: 8080', '8080'),
         ]
 
     def test_scalar_with_a_colon_is_not_a_key(self):
@@ -443,8 +500,8 @@ urls:
 - https://example.com/pack
 """))
         assert rows == [
-            (('urls',), 'urls:'),
-            (None, '- https://example.com/pack'),
+            (('urls',), 'urls:', ''),
+            (None, '- https://example.com/pack', ''),
         ]
 
 
@@ -773,6 +830,200 @@ names:
 """
 
 
+class TestTaggedVariantHelp:
+    """A tagged struct documents a shared field with the help of its own variant."""
+
+    def test_each_variant_keeps_its_own_help(self):
+        """Two variants of a union render the same field with their own comment."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class First(Base, tag='first', tag_field='Driver'):
+            Name: Annotated[str, help_of('first name')] = ''
+
+        class Second(Base, tag='second', tag_field='Driver'):
+            Port: Annotated[int, help_of('second port')] = 1
+            Name: Annotated[str, help_of('second name')] = ''
+
+        class Model(Struct):
+            Remotes: Annotated[Dict[str, Union[First, Second]], help_of('the remotes')] = \
+                msgspec.field(default_factory=dict)
+
+        data = Model(Remotes={'a': First(), 'b': Second()})
+        assert render(data) == """\
+# the remotes
+Remotes:
+  a:
+    # Driver selects the variant of this entry
+    Driver: first
+    # base port
+    Port: 0
+    # first name
+    Name: ''
+  b:
+    # Driver selects the variant of this entry
+    Driver: second
+    # second port
+    Port: 1
+    # second name
+    Name: ''
+"""
+
+    def test_a_variant_without_help_does_not_take_another_variant_help(self):
+        """The branch of the declared variant decides, even when it has no help."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class Empty(Base, tag='empty', tag_field='Driver'):
+            Port: int = 0
+
+        class Other(Base, tag='other', tag_field='Driver'):
+            Port: Annotated[int, help_of('other port')] = 1
+
+        class Model(Struct):
+            Remotes: Dict[str, Union[Empty, Other]] = msgspec.field(default_factory=dict)
+
+        assert render(Model(Remotes={'a': Empty()})) == """\
+Remotes:
+  a:
+    # Driver selects the variant of this entry
+    Driver: empty
+    Port: 0
+"""
+
+    def test_a_value_equal_to_another_tag_keeps_the_branch(self):
+        """Only the first key of an element names its branch, a field value does not."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class First(Base, tag='first', tag_field='Driver'):
+            Name: Annotated[str, help_of('first name')] = ''
+
+        class Second(Base, tag='second', tag_field='Driver'):
+            Name: Annotated[str, help_of('second name')] = ''
+
+        class Model(Struct):
+            Remotes: List[Union[First, Second]] = msgspec.field(default_factory=list)
+
+        data = Model(Remotes=[First(Name='second')])
+        assert render(data) == """\
+Remotes:
+# Driver selects the variant of this entry
+- Driver: first
+  # base port
+  Port: 0
+  # first name
+  Name: second
+"""
+
+    def test_tagged_variants_mixed_with_other_types_keep_their_help(self):
+        """A union may mix tagged structs with a scalar type like int or None."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class First(Base, tag='first', tag_field='Driver'):
+            Name: Annotated[str, help_of('first name')] = ''
+
+        class Second(Base, tag='second', tag_field='Driver'):
+            Port: Annotated[int, help_of('second port')] = 1
+            Name: Annotated[str, help_of('second name')] = ''
+
+        class Model(Struct):
+            Remotes: Dict[str, Union[First, Second, int, None]] = msgspec.field(default_factory=dict)
+
+        data = Model(Remotes={'a': First(), 'b': Second(), 'c': 3, 'd': None})
+        assert render(data) == """\
+Remotes:
+  a:
+    # Driver selects the variant of this entry
+    Driver: first
+    # base port
+    Port: 0
+    # first name
+    Name: ''
+  b:
+    # Driver selects the variant of this entry
+    Driver: second
+    # second port
+    Port: 1
+    # second name
+    Name: ''
+  c: 3
+  d: null
+"""
+
+    def test_a_mixed_union_in_a_sequence(self):
+        """A scalar element between two tagged structs does not keep the previous branch."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class First(Base, tag='first', tag_field='Driver'):
+            Name: Annotated[str, help_of('first name')] = ''
+
+        class Second(Base, tag='second', tag_field='Driver'):
+            Port: Annotated[int, help_of('second port')] = 1
+            Name: Annotated[str, help_of('second name')] = ''
+
+        class Model(Struct):
+            Remotes: List[Union[First, Second, int]] = msgspec.field(default_factory=list)
+
+        data = Model(Remotes=[First(), 3, Second()])
+        assert render(data) == """\
+Remotes:
+# Driver selects the variant of this entry
+- Driver: first
+  # base port
+  Port: 0
+  # first name
+  Name: ''
+- 3
+# Driver selects the variant of this entry
+- Driver: second
+  # second port
+  Port: 1
+  # second name
+  Name: ''
+"""
+
+    def test_each_element_of_a_sequence_keeps_its_branch(self):
+        """Sibling elements of a sequence do not share one tag branch."""
+
+        class Base(Struct):
+            Port: Annotated[int, help_of('base port')] = 0
+
+        class First(Base, tag='first', tag_field='Driver'):
+            Name: Annotated[str, help_of('first name')] = ''
+
+        class Second(Base, tag='second', tag_field='Driver'):
+            Port: Annotated[int, help_of('second port')] = 1
+            Name: Annotated[str, help_of('second name')] = ''
+
+        class Model(Struct):
+            Remotes: List[Union[First, Second]] = msgspec.field(default_factory=list)
+
+        data = Model(Remotes=[First(), Second()])
+        assert render(data) == """\
+Remotes:
+# Driver selects the variant of this entry
+- Driver: first
+  # base port
+  Port: 0
+  # first name
+  Name: ''
+# Driver selects the variant of this entry
+- Driver: second
+  # second port
+  Port: 1
+  # second name
+  Name: ''
+"""
+
+
 class TestYamlConfigWrite:
     """The comments reach the file through YamlConfig."""
 
@@ -782,8 +1033,14 @@ class TestYamlConfigWrite:
             items: Annotated[List[Item], help_of('the items')] = msgspec.field(default_factory=list)
 
         config = YamlConfig('/config.yaml', Model)
-        config.data.items = [Item(Name='a')]
-        assert config.write() is True
+        with logger.mock_capture_writer() as capture:
+            config.data.items = [Item(Name='a')]
+            assert config.write() is True
+        assert capture.concat() == f"""\
+WARNING | Invalid deploy config value: [Errno 2] No such file or directory: '{PathStr.new(abspath('/config.yaml'))}'
+INFO | Write config /config.yaml
+INFO | Write config /config.yaml
+"""
         with open('/config.yaml', encoding='utf-8') as f:
             assert f.read() == """\
 # port help
@@ -799,7 +1056,13 @@ items:
     def test_write_is_the_same_twice(self, fs):
         """The commented text is stable, the second write finds it up to date."""
         config = YamlConfig('/config.yaml', SequenceModel)
-        config.data.Items = [Item(Name='a')]
-        config.data.Publish = {'cos-main': Remote(Bucket='b')}
-        assert config.write() is True
-        assert config.write() is False
+        with logger.mock_capture_writer() as capture:
+            config.data.Items = [Item(Name='a')]
+            config.data.Publish = {'cos-main': Remote(Bucket='b')}
+            assert config.write() is True
+            assert config.write() is False
+        assert capture.concat() == f"""\
+WARNING | Invalid deploy config value: [Errno 2] No such file or directory: '{PathStr.new(abspath('/config.yaml'))}'
+INFO | Write config /config.yaml
+INFO | Write config /config.yaml
+"""

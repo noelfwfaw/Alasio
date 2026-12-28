@@ -18,7 +18,9 @@ from alasio.deploy_dev.pack_server.model import (
 )
 from alasio.deploy_dev.pack_server.publish.drivers import create_store, driver_name
 from alasio.deploy_dev.pack_server.publish.env import env_value
+from alasio.deploy_dev.store.pan123webdav.api import DEFAULT_CONCURRENCY
 from alasio.ext.path import PathStr
+from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
 from tests.deploy_dev.pack_server.publish.conftest import (
     BUCKET, CHANNEL, CONFIG_FILE, ENV_PREFIX, REGION, REMOTE, REMOTE_PREFIX, make_model, make_remote, write_config
@@ -137,6 +139,11 @@ class TestPublishModel:
         assert remote.ReadbackTimeoutSeconds == 30
         assert remote.ReadbackMaxBytes == 1 << 20
 
+    def test_the_webdav_concurrency_defaults_to_the_channel_limit(self):
+        """A 123pan remote defaults to the channel limit of the WebDAV API, COS keeps 8."""
+        assert WebDavRemote(BaseUrl='https://nas.example/dav/pack').Concurrency == DEFAULT_CONCURRENCY['default']
+        assert make_remote().Concurrency == 8
+
     def test_the_webdav_readback_fields_are_read(self, fs, run_dir):
         """The direct-link settings round-trip through the config."""
         write_config(run_dir, make_model({
@@ -200,7 +207,12 @@ class TestPublishConfig:
         example of the group comment is the documentation of the fields
         instead, a remote written back is commented field by field.
         """
-        assert PackRepoConfig.write_template() is True
+        path = f'{run_dir}/config/template.yaml'
+        with logger.mock_capture_writer() as capture:
+            assert PackRepoConfig.write_template() is True
+        assert capture.concat() == f"""\
+INFO | Write config {path}
+"""
         with open(f'{run_dir}/config/template.yaml', encoding='utf-8') as f:
             text = f.read()
         assert 'Publish: {}' in text
@@ -233,7 +245,13 @@ class TestPublishConfig:
     def test_a_broken_config_is_refused(self, fs, run_dir):
         """A value the reader refused is not a run with a default instead."""
         write_text(run_dir, REPO_TEXT + '    Concurrency: abc\n')
-        config = PackRepoConfig(CONFIG_FILE)
+        path = f'{run_dir}/config/{CONFIG_FILE}'
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig(CONFIG_FILE)
+        assert capture.concat() == f"""\
+WARNING | Invalid pack config value: ErrorInfoDetail(msg='Expected `int`, got `str` - at `$.Publish[...].Concurrency`', type=<ErrorType.TYPE_MISMATCH>, loc=('Publish', 'cos-main', 'Concurrency'), ctx=ErrorCtx(expected='int', got='str'), error_value=UNSET, loc_resolved=True, error_value_resolved=False), file={path}
+INFO | Write config {path}
+"""
         # the reader falls back to the default of the value, and records why
         assert config.data.Publish[REMOTE].Concurrency == 8
         with pytest.raises(ConfigError, match='Concurrency'):
@@ -249,7 +267,13 @@ class TestPublishConfig:
         require_valid() refuses the file, and the error names the typo.
         """
         write_text(run_dir, REPO_TEXT + '    Typo: 1\n')
-        config = PackRepoConfig(CONFIG_FILE)
+        path = f'{run_dir}/config/{CONFIG_FILE}'
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig(CONFIG_FILE)
+        assert capture.concat() == f"""\
+WARNING | Invalid pack config value: ErrorInfoDetail(msg='Object contains unknown field `Typo` - at `$.Publish[...]`', type=<ErrorType.UNKNOWN_FIELD>, loc=('Publish', 'cos-main', 'Typo'), ctx=ErrorCtx(), error_value=UNSET, loc_resolved=True, error_value_resolved=False), file={path}
+INFO | Write config {path}
+"""
         with pytest.raises(ConfigError, match='Typo'):
             require_valid(config)
         # the repair deleted the key, or the remote the key belongs to
@@ -265,7 +289,13 @@ class TestPublishConfig:
     def test_an_unknown_driver_is_refused(self, fs, run_dir):
         """A remote of a driver that does not exist is not dropped silently."""
         write_text(run_dir, REPO_TEXT.replace("Driver: cos", "Driver: s3"))
-        config = PackRepoConfig(CONFIG_FILE)
+        path = f'{run_dir}/config/{CONFIG_FILE}'
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig(CONFIG_FILE)
+        assert capture.concat() == f"""\
+WARNING | Invalid pack config value: ErrorInfoDetail(msg="Invalid value 's3' - at `$.Publish[...].Driver`", type=<ErrorType.INVALID_TAG_VALUE>, loc=('Publish', 'cos-main', 'Driver'), ctx=ErrorCtx(), error_value=UNSET, loc_resolved=True, error_value_resolved=False), file={path}
+INFO | Write config {path}
+"""
         assert config.data.Publish == {}
         with pytest.raises(ConfigError, match='Driver'):
             require_valid(config)
@@ -325,6 +355,50 @@ class TestPublishConfig:
         config = write_config(run_dir, make_model({REMOTE: make_remote(TimeoutSeconds=0)}))
         assert config.data.Publish[REMOTE].TimeoutSeconds == 120
         with pytest.raises(ConfigError, match='TimeoutSeconds'):
+            require_valid(config)
+
+    @pytest.mark.parametrize('value', [0, 17, -1])
+    def test_a_concurrency_out_of_range_is_refused(self, fs, run_dir, value):
+        """A Concurrency outside 1..16 falls back to the default and require_valid() refuses it."""
+        config = write_config(run_dir, make_model({REMOTE: make_remote(Concurrency=value)}))
+        assert config.data.Publish[REMOTE].Concurrency == 8
+        with pytest.raises(ConfigError, match='Concurrency'):
+            require_valid(config)
+
+    @pytest.mark.parametrize('value', [1, 16])
+    def test_a_concurrency_on_the_bound_is_accepted(self, fs, run_dir, value):
+        """Both ends of 1..16 are usable values of Concurrency and ReadbackConcurrency."""
+        config = write_config(run_dir, make_model({
+            REMOTE: make_remote(Concurrency=value),
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack',
+                Concurrency=value,
+                ReadbackConcurrency=value),
+        }))
+        assert config.data.Publish[REMOTE].Concurrency == value
+        assert config.data.Publish['nas'].Concurrency == value
+        assert config.data.Publish['nas'].ReadbackConcurrency == value
+        assert require_valid(config) is None
+
+    @pytest.mark.parametrize('value', [0, 17, -1])
+    def test_a_webdav_concurrency_out_of_range_is_refused(self, fs, run_dir, value):
+        """A WebDav Concurrency outside 1..16 falls back to 10 and require_valid() refuses it."""
+        config = write_config(run_dir, make_model({
+            'nas': WebDavRemote(BaseUrl='https://nas.example/dav/pack', Concurrency=value),
+        }))
+        assert config.data.Publish['nas'].Concurrency == 10
+        with pytest.raises(ConfigError, match='Concurrency'):
+            require_valid(config)
+
+    @pytest.mark.parametrize('value', [0, 17, -1])
+    def test_a_readback_concurrency_out_of_range_is_refused(self, fs, run_dir, value):
+        """A ReadbackConcurrency outside 1..16 falls back to 8 and require_valid() refuses it."""
+        config = write_config(run_dir, make_model({
+            'nas': WebDavRemote(
+                BaseUrl='https://nas.example/dav/pack', ReadbackConcurrency=value),
+        }))
+        assert config.data.Publish['nas'].ReadbackConcurrency == 8
+        with pytest.raises(ConfigError, match='ReadbackConcurrency'):
             require_valid(config)
 
 
@@ -625,6 +699,24 @@ class TestWebDavDriver:
             assert store.cdn_api._limiter.get_default().total_tokens == 4
             assert store.cdn_api.timeout == 77.0
             assert store.api._authorization == f'Basic {expected}'
+        finally:
+            await store.aclose()
+
+    @pytest.mark.trio
+    async def test_the_default_concurrency_covers_a_write_phase(self):
+        """The default channel limit is above the sum of the operation limits it carries.
+
+        The WebDAV proofs (get), uploads and MKCOLs of a publication run at the
+        same time: the channel limit must exceed their sum so none of them
+        queues on the global limiter instead of its own operation limit.
+        """
+        store = create_store('nas', make_webdav_remote(), CHANNEL)
+        try:
+            assert store.default_concurrency == DEFAULT_CONCURRENCY['default']
+            assert store.api._limiter.get_default().total_tokens == DEFAULT_CONCURRENCY['default']
+            limits = DEFAULT_CONCURRENCY
+            assert store.default_concurrency > (
+                limits['get'] + limits['upload'] + limits['mkcol'])
         finally:
             await store.aclose()
 

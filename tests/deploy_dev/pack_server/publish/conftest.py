@@ -32,6 +32,7 @@ from alasio.ext.file.yamlconfig import YamlConfig
 from alasio.ext.path import PathStr
 from alasio.ext.path.atomic import atomic_write
 from alasio.ext.path.calc import subpath_to, to_posix
+from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
 from tests.deploy_dev.pack_server.conftest import use_memory_lock
 from tests.deploy_dev.store.cos.fake_cos import FakeCos
@@ -170,8 +171,23 @@ def write_config(run_dir, model=None, name=CONFIG_FILE):
     model = make_model() if model is None else model
     folder = PathStr.new(run_dir).joinpath(PackRepoConfig.CONFIG_FOLDER)
     folder.makedirs(exist_ok=True)
-    YamlConfig(folder.joinpath(name), model=PackRepoModel).write_data(model)
-    return PackRepoConfig(name)
+    path = folder.joinpath(name)
+    with logger.mock_capture_writer() as capture:
+        YamlConfig(path, model=PackRepoModel).write_data(model)
+    assert capture.concat() == f"""\
+INFO | Write config {path}
+"""
+    with logger.mock_capture_writer() as capture:
+        config = PackRepoConfig(name)
+    if config.errors:
+        expected = ''
+        for error in config.errors:
+            expected += f'WARNING | Invalid pack config value: {error}, file={path}\n'
+        expected += f'INFO | Write config {path}\n'
+        assert capture.concat() == expected
+    else:
+        assert capture.concat() == ''
+    return config
 
 
 def make_store(remote, workspace, service):
@@ -407,6 +423,80 @@ async def fill(workspace, service, remote=None, concurrency=1):
     local = LocalGeneration(workspace.workspace, workspace.latest, concurrency)
     await ChannelUpload(local, store, remote_name='cos-main', concurrency=concurrency).run()
     return store
+
+
+async def _warm(local):
+    """
+    Read every prepared file of a generation to completion.
+
+    The completion line of the warmup is captured by a writer of its own, one
+    without the parent chain of mock_capture_writer: a test that captures the
+    run itself must not find the warmup line in the log it asserts, and the
+    line is never written to a file.
+
+    Args:
+        local (LocalGeneration): The generation, prepared
+
+    Returns:
+        LocalGeneration: The same instance, every file read
+    """
+    import trio
+
+    from alasio.logger import logger
+    from alasio.logger.writer import CaptureWriter
+
+    writer = logger._writer
+    logger._writer = CaptureWriter()
+    try:
+        async with trio.open_nursery() as nursery:
+            local.start(nursery)
+    finally:
+        logger._writer = writer
+    return local
+
+
+async def prewarm(local):
+    """
+    Read a whole generation before the test runs a publication.
+
+    Most tests are about what a publication asks the mirror or writes in its
+    log, not about how its local reads interleave with that work: the warmup
+    completes here first, and its completion line stays out of the test.
+
+    Args:
+        local (LocalGeneration): The generation to read
+
+    Returns:
+        LocalGeneration: The same instance, every file read
+    """
+    await local.prepare()
+    return await _warm(local)
+
+
+def prewarm_upload_runs(monkeypatch):
+    """
+    Have every UploadRun of a test warm its generation before publishing.
+
+    A golden log test asserts the whole log of a run, and where the warmup
+    completion lands in that log depends on how the scheduler interleaves the
+    reads with the requests. The local generation reads in prepare() instead,
+    before the listing, so the rest of the log is independent of the scheduler
+    and the completion line stays out of the capture.
+
+    Args:
+        monkeypatch (pytest.MonkeyPatch): The fixture of the test
+    """
+    import alasio.deploy_dev.pack_server.publish.upload as upload_module
+    from alasio.deploy_dev.pack_server.publish.local import LocalGeneration
+
+    class PrewarmedLocalGeneration(LocalGeneration):
+        """A local generation whose reads complete in prepare()."""
+
+        async def prepare(self):
+            await super().prepare()
+            await _warm(self)
+
+    monkeypatch.setattr(upload_module, 'LocalGeneration', PrewarmedLocalGeneration)
 
 
 def age_objects(service, seconds, keys=None):

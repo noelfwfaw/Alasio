@@ -5,9 +5,15 @@ The config example must stay readable by the pack model and pass the checks of
 every remote driver; the workflow example must stay aligned with the required
 arguments and checkout contract of the CI entry.
 """
+import ast
+import re
+import subprocess
+import sys
+
 import msgspec
 import pytest
 
+from alasio.deploy.simple_pip.parse_req import Requirements
 from alasio.deploy_dev.example.update import main as update_main, update_config
 from alasio.deploy_dev.git_over_cdn.model import GitOverCdnConfig
 from alasio.deploy_dev.pack_server import model as model_module
@@ -106,6 +112,13 @@ class TestPackGen:
         triggers = workflow.get('on', workflow.get(True))
         assert set(triggers) == {'push', 'workflow_dispatch'}
 
+    def test_runs_only_in_the_repo_repository(self):
+        """The job runs only in the repository named by Repo, never in a fork."""
+        job = self.read()['jobs']['pack']
+        model = TestPackConfig.read().data
+        assert job['if'] == (
+            f"github.repository == '{model.Repo.Author}/{model.Repo.Repo}'")
+
     def test_checkout_contract(self):
         """The checkout fetches the full history and the tags."""
         steps = self.read()['jobs']['pack']['steps']
@@ -149,6 +162,213 @@ class TestPackGen:
             'ALASIO_123PAN_WEBDAV_USERNAME',
             'ALASIO_123PAN_WEBDAV_PASSWORD',
         }
+
+    def test_alasio_version_comes_from_requirements(self):
+        """The workflow pins alasio to the version its dependency file pins."""
+        steps = self.read()['jobs']['pack']['steps']
+        run = steps[-1]['run']
+        assert "uv run --quiet --no-project --python 3.14 python -c '" in run
+        assert 'ALASIO_DEPS=requirements.txt' in run
+        assert '[ ! -f "$ALASIO_DEPS" ] && [ -f pyproject.toml ]' in run
+        assert "' < \"$ALASIO_DEPS\")" in run
+        assert '--with "alasio[backend,pack]==${ALASIO_VERSION}"' in run
+        assert '--with "alasio[backend,pack]"' not in run
+        # the pin is read before the step installs alasio at it
+        assert run.index('< "$ALASIO_DEPS"') < run.index('--with "alasio[backend,pack]==')
+        assert 'python3' not in run
+
+
+class TestWorkflowAlasioVersion:
+    """The inline script of packgen.yml reads the alasio pin before installation."""
+
+    PIN_FORMS = [
+        ('alasio==2.0.8\n', '2.0.8'),
+        ('alasio == 2.0.8\n', '2.0.8'),
+        ('alasio[backend,pack]==2.0.8\n', '2.0.8'),
+        ('alasio==2.0.8; python_version < "3.9"\n', '2.0.8'),
+        ('alasio==2.0.8  # pinned by the lock\n', '2.0.8'),
+        ('alasio==2.0.8#comment\n', '2.0.8'),
+        ('alasio==2.0.8 \\\n    --hash=sha256:abcd\n', '2.0.8'),
+        ('alasio==2.0.8\r\n', '2.0.8'),
+        ('AlAsio==2.0.8\n', '2.0.8'),
+        ('  alasio==2.0.8\n', '2.0.8'),
+        ('alasio==2.0.8rc1\n', '2.0.8rc1'),
+    ]
+
+    NON_PIN_FORMS = [
+        'httpx==0.28.1\ntrio==0.34.0\n',
+        '# alasio==2.0.8\n',
+        '--extra-index-url https://example.com/alasio==2.0.8\n',
+        'notalasio==2.0.8\nalasio-extra==2.0.8\n',
+        'alasio>=2.0.8\n',
+        'alasio\n',
+        'alasio==2.0.*\n',
+        'alasio===2.0.8\n',
+        'alasio @ https://example.com/alasio-2.0.8-py3-none-any.whl\n',
+    ]
+
+    PYPROJECT_PINS = [
+        ('[project]\ndependencies = ["adbutils==0.11.0", "AlAsio[backend,pack]==2.0.8", "trio==0.34.0"]\n',
+         '2.0.8'),
+        ('[project]\ndependencies = ["alasio==2.0.8 ; python_version < \'3.12\'"]\n', '2.0.8'),
+        ('[project.optional-dependencies]\nbackend = ["alasio[backend,pack]==2.0.8"]\n', '2.0.8'),
+        ('[dependency-groups]\ntest = ["pytest==8.3.4", "alasio==2.0.8", {include-group = "lint"}]\n',
+         '2.0.8'),
+        ('[tool.poetry.dependencies]\npython = "==3.8.20"\nalasio = "==2.0.8"\ntrio = "0.27.0"\n',
+         '2.0.8'),
+        ('[tool.poetry.dependencies]\nalasio = "2.0.8"\n', '2.0.8'),
+        ('[tool.poetry.dependencies]\nalasio = "=2.0.8"\n', '2.0.8'),
+        ('[tool.poetry.group.dev.dependencies]\nalasio = "0.2.8"\n', '0.2.8'),
+        ('[tool.poetry.dev-dependencies]\nalasio = "==2.0.8"\n', '2.0.8'),
+        ('[tool.poetry.extras]\nfull = ["alasio==2.0.8"]\n', '2.0.8'),
+        ('[project]\ndependencies = ["httpx==0.28.1"]\n\n[tool.poetry.dependencies]\nalasio = "==2.0.8"\n',
+         '2.0.8'),
+        # the same version named twice is still one pin
+        ('alasio==2.0.8\nalasio==2.0.8\n', '2.0.8'),
+        ('[project]\ndependencies = ["alasio==2.0.8"]\n\n[tool.poetry.dependencies]\nalasio = "2.0.8"\n',
+         '2.0.8'),
+    ]
+
+    CONFLICT_FORMS = [
+        'alasio==2.0.8\nalasio==2.0.9\n',
+        'alasio==2.0.8\nAlAsio[backend,pack]==2.0.9\n',
+        '[project]\ndependencies = ["alasio==2.0.8"]\n\n[project.optional-dependencies]\nfull = ["alasio==2.0.9"]\n',
+        '[project]\ndependencies = ["alasio==2.0.8"]\n\n[tool.poetry.dependencies]\nalasio = "2.0.9"\n',
+    ]
+
+    PYPROJECT_NON_PINS = [
+        '[project]\ndependencies = ["alasio>=2.0.8"]\n',
+        '[tool.poetry.dependencies]\nalasio = "^2.0"\n',
+        '[tool.poetry.dependencies]\nalasio = "~2.0"\n',
+        '[tool.poetry.dependencies]\nalasio = ">=2.0.8"\n',
+        '[tool.poetry.dependencies]\nalasio = "2.0.*"\n',
+        '[tool.poetry.dependencies]\nalasio = { git = "https://example.com/alasio.git" }\n',
+        '[tool.poetry.dependencies]\nalasio = { path = "../alasio" }\n',
+        '# alasio == 2.0.8\n[project]\ndependencies = []\n',
+    ]
+
+    @staticmethod
+    def code():
+        """The Python code the workflow runs, cut out of the packgen.yml run step."""
+        workflow = yaml_loads(EXAMPLE_DIR.joinpath('packgen.yml').atomic_read_bytes())
+        run = workflow['jobs']['pack']['steps'][-1]['run']
+        _, sep, rest = run.partition("uv run --quiet --no-project --python 3.14 python -c '")
+        assert sep, 'the workflow reads the alasio pin inline with the uv-installed Python'
+        code, sep, _ = rest.partition("' < \"$ALASIO_DEPS\")")
+        assert sep, 'the inline script reads the dependency file from stdin'
+        return code
+
+    @staticmethod
+    def pattern():
+        """The regular expression of the inline script, read out of its AST."""
+        for node in ast.walk(ast.parse(TestWorkflowAlasioVersion.code())):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr == 'findall' and node.args \
+                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                return node.args[0].value
+        raise AssertionError('the inline script carries no re.findall() of the pin')
+
+    @staticmethod
+    def run(content):
+        """Run the inline script in a child process with `content` on stdin."""
+        return subprocess.run(
+            [sys.executable, '-c', TestWorkflowAlasioVersion.code()],
+            input=content, capture_output=True, encoding='utf-8', timeout=60)
+
+    def test_the_uv_style_file(self):
+        """The pins, the via and from annotations and the options of a uv lock."""
+        content = """\
+--extra-index-url https://py38deps.github.io/py38deps/simple/
+
+adbutils==0.11.0
+    # via
+    #   azurlaneautoscript (pyproject.toml)
+    # from https://pypi.org/simple
+AlAsio[backend,image]==2.0.8
+    # via azurlaneautoscript (pyproject.toml)
+    # from https://pypi.org/simple
+trio==0.34.0
+"""
+        result = self.run(content)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == '2.0.8\n'
+        assert result.stderr == ''
+        # the inline regex reads the pin the client parser reads
+        with logger.mock_capture_writer() as capture:
+            assert Requirements(content).dict_deps['alasio'] == '2.0.8'
+        assert capture.concat() == """\
+WARNING | 3 pins have no provided source, treated as official: the requirements file declares the extra index "https://py38deps.github.io/py38deps/simple/"
+"""
+
+    @pytest.mark.parametrize('content, expected', PIN_FORMS)
+    def test_pin_forms(self, content, expected):
+        """The forms of an exact pin in a requirements file are read."""
+        result = self.run(content)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f'{expected}\n'
+        assert result.stderr == ''
+
+    @pytest.mark.parametrize('content', NON_PIN_FORMS)
+    def test_a_missing_pin_fails(self, content):
+        """A file without an exact pin fails the command with the reason."""
+        result = self.run(content)
+        assert result.returncode != 0
+        assert result.stdout == ''
+        assert 'not pinned in requirements.txt' in result.stderr
+
+    @pytest.mark.parametrize('content, expected', PIN_FORMS)
+    def test_the_regex_matches_the_pin(self, content, expected):
+        """The regex of the inline script matches each exact pin on its own."""
+        assert re.findall(self.pattern(), content) == [expected]
+
+    @pytest.mark.parametrize('content', NON_PIN_FORMS)
+    def test_the_regex_ignores_non_pins(self, content):
+        """The regex of the inline script matches no other line of the file."""
+        # the inline script strips the comments of the file before the search
+        text = re.sub(r'(?m)#.*$', '', content)
+        assert re.findall(self.pattern(), text) == []
+
+    @pytest.mark.parametrize('content', CONFLICT_FORMS)
+    def test_pins_of_the_same_version_pass(self, content):
+        """Two lines naming the same version are one pin, the command passes."""
+        result = self.run(content.replace('2.0.9', '2.0.8'))
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == '2.0.8\n'
+        assert result.stderr == ''
+
+    @pytest.mark.parametrize('content', CONFLICT_FORMS)
+    def test_pins_of_different_versions_fail(self, content):
+        """Two pins naming different versions fail the command before anything installs."""
+        result = self.run(content)
+        assert result.returncode != 0
+        assert result.stdout == ''
+        assert 'alasio is pinned to more than one version: 2.0.8, 2.0.9' in result.stderr
+
+    def test_uses_the_standard_library_only(self):
+        """The script runs before alasio is installed, so it imports no alasio module."""
+        imported = set()
+        for node in ast.walk(ast.parse(self.code())):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split('.')[0])
+        assert imported == {'re', 'sys'}
+
+    @pytest.mark.parametrize('content, expected', PYPROJECT_PINS)
+    def test_pyproject_pins(self, content, expected):
+        """An exact pin of a pyproject.toml is read by the same line regex."""
+        result = self.run(content)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f'{expected}\n'
+        assert result.stderr == ''
+
+    @pytest.mark.parametrize('content', PYPROJECT_NON_PINS)
+    def test_pyproject_non_pins_fail(self, content):
+        """A pyproject.toml without an exact pin fails with the reason."""
+        result = self.run(content)
+        assert result.returncode != 0
+        assert result.stdout == ''
+        assert 'not pinned in requirements.txt or pyproject.toml' in result.stderr
 
 
 MINIMAL_PACK = b"""\

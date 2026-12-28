@@ -1,6 +1,7 @@
 from typing import Optional
 
 from alasio.backport import removeprefix
+from alasio.config.const import ADVANCED_NONE
 from alasio.config.entry.mod_entry import ModEntry
 from alasio.config_dev.gen.gen_config import ConfigGenerator, remove_stale_file
 from alasio.config_dev.parse.base import DefinitionError
@@ -204,6 +205,17 @@ class CrossNavGenerator:
 
             group.args = args
             group.dashboard = dashboard
+            # The rows of the Scheduler family render in the card header, which
+            # is not behind the advanced settings, so they can not be hidden.
+            # Only the declaration of the group itself is checked: its level is
+            # a shorthand expanded onto the args in parse_groups, never
+            # inherited by a variant.
+            if group.advanced != ADVANCED_NONE and 'Scheduler' in mro:
+                raise DefinitionError(
+                    f'Group "{group.name}" must not be advanced, '
+                    f'the Scheduler rows render in the card header',
+                    file=group.parser.file if group.parser else '',
+                    keys=[group.name, 'advanced'], value=group.advanced)
             # dashboard is assigned after construction, populate its args explicitly
             group.populate_dashboard()
 
@@ -702,6 +714,11 @@ class CrossNavGenerator:
                         info = {'group': ref.model, 'arg': '_info', 'dashboard': group.dashboard}
                         if group.dashboard_color:
                             info['dashboard_color'] = group.dashboard_color
+                        if group.advanced != ADVANCED_NONE:
+                            # The summary row is the only row a dashboard group
+                            # shows: the level of the group is a shorthand that
+                            # reaches it like it reaches the args of a plain group
+                            info['advanced'] = group.advanced
                         args['_info'] = NoIndent(info)
                     for arg_name, arg in group.args.items():
                         if arg.hide:
@@ -734,6 +751,9 @@ class CrossNavGenerator:
                         option_dict = row.get('option_dict')
                         if option_dict:
                             row['option_dict'] = {k: NoIndent(v) for k, v in option_dict.items()}
+                        option_group = row.get('option_group')
+                        if option_group:
+                            row['option_group'] = {k: NoIndent(v) for k, v in option_group.items()}
                         levels = row.get('levels')
                         if levels:
                             # A level holds its tables from the most specific

@@ -16,7 +16,9 @@ from alasio.adb.protocol.tcp_protocol import AdbProtocolTCP
 from alasio.logger import logger
 from tests.adb.protocol.fake_adbd.model import ShellReply
 from tests.adb.protocol.fake_adbd.socket import FakeAdbd
-from tests.adb.protocol.tcp_protocol.helpers import _NullSock, buffered, decode_message, drip_bytes, make_stream, packed
+from tests.adb.protocol.tcp_protocol.helpers import (
+    BrokenSock, _NullSock, buffered, decode_message, drip_bytes, make_stream, packed
+)
 
 pytestmark = [
     pytest.mark.parallel,
@@ -116,6 +118,7 @@ class TestMessageRecvValidation:
             with pytest.raises(AdbMessageInvalid):
                 client.connect()
 
+    @pytest.mark.manual_connection_logs
     def test_an_invalid_message_ends_the_connection(self):
         """A bad message mid session drops the connection, it is not skipped
 
@@ -125,19 +128,28 @@ class TestMessageRecvValidation:
         streams of it must end at once instead of waiting for their timeouts.
         """
         with FakeAdbd(responder=lambda command, shell_v2: ShellReply(stdout=b'x')) as adbd:
-            client = AdbProtocolTCP(port=adbd.port)
+            port = adbd.port
+            client = AdbProtocolTCP(port=port)
             client.timeout = 0.3
-            client.connect()
-            try:
-                adbd.fault_on_reply = 'bad_magic'
-                with pytest.raises(AdbConnectionClosed):
-                    client.open_stream('shell:x')
-                assert adbd.wait_for(lambda: client._broken)
-                with pytest.raises(AdbConnectionClosed) as e:
-                    client.open_stream('shell:x')
-                assert 'broken' in str(e.value)
-            finally:
-                client.disconnect()
+            with logger.mock_capture_writer() as capture:
+                client.connect()
+                try:
+                    adbd.fault_on_reply = 'bad_magic'
+                    with pytest.raises(AdbConnectionClosed):
+                        client.open_stream('shell:x')
+                    assert adbd.wait_for(lambda: client._broken)
+                    with pytest.raises(AdbConnectionClosed) as e:
+                        client.open_stream('shell:x')
+                    assert 'broken' in str(e.value)
+                finally:
+                    client.disconnect()
+        assert sorted(capture.concat().splitlines()) == sorted(f"""\
+INFO | Connecting to 127.0.0.1:{port}
+INFO | Connected to 127.0.0.1:{port}
+WARNING | Connection to 127.0.0.1:{port} is broken, receiving ended: AdbMessageInvalid: Magic not match, expect 2797515952, got 2797515953
+INFO | Disconnecting to 127.0.0.1:{port}
+INFO | Disconnected to 127.0.0.1:{port}
+""".splitlines())
 
     def test_a_message_of_an_unknown_stream_is_dropped(self):
         """A stale message of a stream that ended does not kill the thread"""
@@ -167,6 +179,47 @@ class TestMessageRecvValidation:
         assert sock.sent == []
         assert capture.fd.any_contains('Unexpected command')
         assert buffered(stream) == b''
+
+
+class TestCloseAnswer:
+    """The answer of the client to the CLSE of a stream"""
+
+    @staticmethod
+    def closing_stream():
+        """
+        Build a protocol with a stream the device just closed
+
+        Returns:
+            tuple: (protocol, sock, stream), the connection of the protocol is
+                the socket until a test detaches it
+        """
+        protocol = AdbProtocolTCP()
+        sock = BrokenSock()
+        protocol._sock = sock
+        stream = make_stream()
+        stream.remote_id = 9
+        protocol._stream_dict[stream.local_id] = stream
+        return protocol, sock, stream
+
+    def test_an_answer_of_a_live_connection_is_reported(self):
+        """An answer a live connection can not send is a warning"""
+        protocol, sock, stream = self.closing_stream()
+
+        with logger.mock_capture_writer() as capture:
+            protocol._dispatch_message(sock, CLSE, 9, stream.local_id, b'')
+
+        assert capture.fd.any_contains('Failed to answer the CLSE of stream')
+
+    def test_an_answer_of_a_detached_connection_is_silent(self):
+        """The disconnect of the connection already took its write direction down"""
+        protocol, sock, stream = self.closing_stream()
+        # disconnect() detaches the connection before it closes the socket
+        protocol._sock = None
+
+        with logger.mock_capture_writer() as capture:
+            protocol._dispatch_message(sock, CLSE, 9, stream.local_id, b'')
+
+        assert capture.concat() == ''
 
 
 class TestInvalidMessageText:

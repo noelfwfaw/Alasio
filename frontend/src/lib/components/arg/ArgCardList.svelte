@@ -98,6 +98,29 @@
 
   // Track visible size of each group in the viewport
   let groupViewportSizes = $state<Record<string, { width: number; height: number }>>({});
+  // Track the full height of each card element, for the adaptive threshold
+  let groupTotalHeights = $state<Record<string, number>>({});
+
+  /**
+   * Record the full height of a card element.
+   *
+   * The scroll indicator picks the first card whose visible height exceeds its
+   * threshold: a full card is detected at 68px (card gap space-y-4 + card
+   * bottom py-6 + last arg min-h-7 = 68px), while a folded bar is only about
+   * 32px tall and would be skipped at a fixed 68px, so a card shorter than that
+   * uses 3/4 of its own height instead.
+   */
+  function trackCardHeight(key: string) {
+    return (node: HTMLElement) => {
+      const observer = new ResizeObserver((entries) => {
+        if (entries[0]) groupTotalHeights[key] = entries[0].contentRect.height;
+      });
+      observer.observe(node);
+      return () => {
+        observer.disconnect();
+      };
+    };
+  }
 
   // Synchronize indicateCard with groupViewportSizes
   $effect(() => {
@@ -105,9 +128,14 @@
     const keys = Object.keys(data || {});
 
     // calculate foundKey before early return of isScrolling, so groupViewportSizes[key] gets referenced in effect
-    // Find the first group in the data order that has > 68px visible height
-    // (card gap space-y-4) + (card bottom py-6) + (last arg min-h-7) = 68px
-    const foundKey = keys.find((key) => (groupViewportSizes[key]?.height || 0) > 68);
+    // Find the first group in the data order that shows more than its threshold:
+    // 68px of a card, or 3/4 of a folded bar shorter than that
+    const foundKey = keys.find((key) => {
+      const visible = groupViewportSizes[key]?.height || 0;
+      const total = groupTotalHeights[key] || 0;
+      const threshold = total > 0 ? Math.min(68, total * 0.75) : 68;
+      return visible > threshold;
+    });
 
     // MUST untrack scrollHelper.isScrolling
     // when having multiple cards at list bottom, user clicks the last card,
@@ -138,16 +166,17 @@
   const cardClass = $derived(cardWidth(parentWidth));
 </script>
 
-<div bind:this={root} use:elementSize={containerSize} class={cn("relative space-y-4", className)}>
+<div bind:this={root} {@attach elementSize(containerSize)} class={cn("relative space-y-4", className)}>
   {#each Object.entries(data || {}) as [cardKey] (cardKey)}
     <div
       bind:this={groupElements[cardKey]}
-      use:elementViewportSize={{
+      {@attach elementViewportSize({
         onChange: (width, height) => {
           groupViewportSizes[cardKey] = { width, height };
         },
         root: scrollParent,
-      }}
+      })}
+      {@attach trackCardHeight(cardKey)}
       data-group-key={cardKey}
       class="scroll-mt-6"
     >

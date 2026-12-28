@@ -17,6 +17,12 @@ from alasio.logger.writer import CaptureWriter, LogWriter
 
 patch_startup()
 
+# Exception tracebacks render the local variables of every frame by default:
+# they are the first thing needed when debugging a game script. The CI entries
+# mute them with logger.mute_traceback_locals() because their logs are public
+# and may hold credentials read from the environment.
+_show_traceback_locals = True
+
 
 def rich_formatter(exc_info):
     """
@@ -38,7 +44,7 @@ def rich_formatter(exc_info):
 
     tb = Traceback.from_exception(
         # see structlog.dev.RichTracebackFormatter()
-        *exc_info, show_locals=True, word_wrap=True, max_frames=100,
+        *exc_info, show_locals=_show_traceback_locals, word_wrap=True, max_frames=100,
     )
     if hasattr(tb, "code_width"):
         # `code_width` requires `rich>=13.8.0`
@@ -205,6 +211,23 @@ INFO | Hello Info
         '''
         return CaptureWriterContext(self)
 
+    def reject_log_file_writes(self):
+        """
+        Record the log file writes of a block and fail when it wrote any.
+
+        A test that logs to the log file instead of asserting the captured log
+        pollutes the real log: the writes are recorded for the whole block and
+        the failure is raised at its exit with the hint of
+        ``logger.mock_capture_writer()`` and ``capture.concat()``. The writes
+        of a worker thread are reported the same way, without an exception
+        raised inside the thread.
+
+        Returns:
+            ContextManager: The block that rejects the log file writes
+        """
+        from alasio.logger.testing import reject_log_file_writes
+        return reject_log_file_writes()
+
     def mute(self, stdout=False, fd=False, backend=False, all=False):
         """
         Mute logging outputs.
@@ -222,6 +245,34 @@ INFO | Hello Info
         Clear all mutes.
         """
         self._writer.mute_clear()
+
+    @property
+    def show_traceback_locals(self):
+        """
+        Whether exception tracebacks render local variables of every frame.
+
+        Returns:
+            bool: True unless mute_traceback_locals() turned locals off
+        """
+        return _show_traceback_locals
+
+    def mute_traceback_locals(self, mute=True):
+        """
+        Hide the local variables of traceback frames in exception logs.
+
+        Locals are printed by default because they are essential when debugging
+        game scripts. They can also contain credentials, such as the COS and
+        123pan values read from the environment by the CI entry, so a process
+        whose logs are public calls this once before running to leave them out.
+        The setting affects both the rich and plain renderings of every
+        exception logged by the process; it is independent of mute().
+
+        Args:
+            mute (bool): True to hide locals, False to print them again.
+                Defaults to True
+        """
+        global _show_traceback_locals
+        _show_traceback_locals = not mute
 
     def check_rotate(self):
         """
@@ -285,6 +336,34 @@ INFO | Hello Info
         """
         with self._lock:
             return self._writer.set_name(name)
+
+    @contextmanager
+    def force_stdout(self):
+        """
+        Write the lines of the block to stdout as well in electron mode
+
+        In electron mode the logger writes only the log file: the stdout of the
+        process chain is read by the webapp for its startup log, not by a
+        terminal. A failure that has to reach the webapp enters this block to
+        restore the stdout output of the lines inside it. The stdout text is
+        plain, without terminal colors, because the reader is the webapp.
+
+        Yields:
+            None: The block whose lines also go to stdout
+        """
+        writer = self._writer
+        with self._lock:
+            is_electron = writer.is_electron
+            plain_stdout = writer.plain_stdout
+            if is_electron:
+                writer.is_electron = False
+                writer.plain_stdout = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                writer.is_electron = is_electron
+                writer.plain_stdout = plain_stdout
 
     def _process_event(self, level, event, event_dict, exc_info=None):
         """
@@ -405,9 +484,10 @@ INFO | Hello Info
             backend_event (dict): Event dictionary for backend
         """
         writer = self._writer
-        backend_inited = writer.backend.inited
-        is_electron = writer.is_electron
         with self._lock:
+            backend_inited = writer.backend.inited
+            is_electron = writer.is_electron
+            plain_stdout = writer.plain_stdout
             if backend_inited:
                 # backend + file
                 job = writer.backend.send_log(backend_event)
@@ -423,7 +503,7 @@ INFO | Hello Info
                     # stdout + file
                     writer.fd.write(text_plain)
                     try:
-                        writer.stdout.write(text_rich)
+                        writer.stdout.write(text_plain if plain_stdout else text_rich)
                     except (OSError, ValueError):
                         # stdout pipe may be broken while the host process is
                         # shutting down; logging must never raise into the caller

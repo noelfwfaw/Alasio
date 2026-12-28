@@ -133,7 +133,9 @@ class ModLoader:
                 value:
                     {"i18n": name} for normal cards
                     {"i18n": name, "scheduler": True} for cards with scheduler
-
+                    {"i18n": name, "advanced": True} for cards whose settings
+                        are all advanced (generated statically, the frontend
+                        overrides it with the live arg data of the shown nav)
         Raises:
             KeyError:
         """

@@ -7,10 +7,17 @@
  * input takes the whole width of the card.
  */
 import { mount, unmount } from "svelte";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushEffects } from "$lib/test-utils/flush-effects";
 import Arg from "./Arg.svelte";
 import type { ArgData } from "./utils.svelte";
+
+/** jsdom has no ResizeObserver, which the floating layer of bits-ui needs */
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
 
 let mounted: any[] = [];
 
@@ -50,12 +57,27 @@ function bottomLine(target: HTMLElement): Element | null {
   return target.querySelector(".border-b-2");
 }
 
+/**
+ * The popup of a bits-ui select renders through the presence layer, which
+ * settles after a frame the way the real page opens it.
+ */
+async function settle() {
+  await flushEffects();
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  await flushEffects();
+}
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+});
+
 afterEach(() => {
   for (const component of mounted) {
     unmount(component);
   }
   mounted = [];
   document.body.innerHTML = "";
+  vi.unstubAllGlobals();
 });
 
 describe("TestArgInputLine", () => {
@@ -124,5 +146,78 @@ describe("TestArgInputLine", () => {
 
     expect(arg.value).toBe("edited");
     expect(handleEdit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("TestArgCompactSelect", () => {
+  it("maps select-compact and renders a single option as static", async () => {
+    const { target } = await mountArg(
+      makeArg({
+        dt: "select-compact",
+        layout: undefined,
+        value: "auto",
+        option: ["auto"],
+        option_i18n: { auto: "Auto" },
+      }),
+    );
+
+    expect(target.querySelector("[data-slot='select-trigger']")).toBeNull();
+    expect(target.textContent).toContain("Auto");
+  });
+
+  it("maps select-compact and keeps the select for several options", async () => {
+    const { target } = await mountArg(
+      makeArg({ dt: "select-compact", layout: undefined, value: "auto", option: ["auto", "manual"] }),
+    );
+
+    expect(target.querySelector("[data-slot='select-trigger']")).not.toBeNull();
+  });
+
+  it("maps secondary-select-compact and renders a single group as a plain select", async () => {
+    const { target } = await mountArg(
+      makeArg({
+        dt: "secondary-select-compact",
+        layout: undefined,
+        value: "a",
+        option: undefined,
+        option_dict: { only: ["a", "b"] },
+      }),
+    );
+
+    const trigger = target.querySelector<HTMLButtonElement>("[data-slot='select-trigger']");
+    expect(trigger).not.toBeNull();
+
+    trigger!.click();
+    await settle();
+
+    // The plain select shows the group name as its heading, not a group column
+    expect(document.querySelector("[data-slot='select-group-heading']")?.textContent?.trim()).toBe("only");
+    expect(document.querySelector("[data-slot='select-item']")).not.toBeNull();
+    expect(document.querySelector('[role="tab"]')).toBeNull();
+  });
+
+  it("maps secondary-select-compact and renders several groups as the secondary select", async () => {
+    const { target } = await mountArg(
+      makeArg({
+        dt: "secondary-select-compact",
+        layout: undefined,
+        value: "a",
+        option: undefined,
+        option_dict: { g1: ["a", "b"], g2: ["c"] },
+      }),
+    );
+
+    const trigger = target.querySelector<HTMLButtonElement>("[data-slot='select-trigger']");
+    expect(trigger).not.toBeNull();
+
+    trigger!.click();
+    await settle();
+
+    // The two column popup of the secondary select, a plain select renders select items instead
+    expect(document.querySelector("[data-slot='select-item']")).toBeNull();
+    expect([...document.querySelectorAll<HTMLElement>('[role="tab"]')].map((el) => el.textContent?.trim())).toEqual([
+      "g1",
+      "g2",
+    ]);
   });
 });

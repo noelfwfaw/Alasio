@@ -15,6 +15,15 @@
     return { task: "ArgInput", group, arg: argName, dt, value, ...extra };
   }
 
+  /**
+   * Display groups of a filter-order-group or filter-order-select-group mock.
+   * The backend sends the flattened members as "option" as well, the mock
+   * derives it so the card data has the same shape as a generated payload.
+   */
+  function groups(option_group: Record<string, string[]>) {
+    return { option: Object.values(option_group).flat(), option_group };
+  }
+
   function info(group: string, name: string, help?: string): InfoData {
     return { group, arg: "_info", card: `card-${group}`, name, help };
   }
@@ -143,38 +152,127 @@
       },
     }),
     // dt=select shows option_i18n labels, options can be any literal type
-    Select: makeCard(info("Select", "Select", "dt=select · dt=secondary-select · labels from option_i18n"), {
-      Select: {
-        Str: arg("Select", "Str", "select", "auto", {
-          name: "select",
-          option: ["auto", "manual", "disabled"],
-          option_i18n: { auto: "Auto", manual: "Manual", disabled: "Disabled" },
-        }),
-        Int: arg("Select", "Int", "select", 1, { name: "select (int)", option: [1, 2, 3] }),
-        // dt=secondary-select splits the options into groups: the left column
-        // is a navigation aid (it is not stored), only an option commits
-        Chapter: arg("Select", "Chapter", "secondary-select", "2-3", {
-          name: "secondary-select",
-          option_dict: {
-            chapter1: ["1-1", "1-2", "1-3"],
-            chapter2: ["2-1", "2-2", "2-3"],
-            chapter3: ["3-1", "3-2", "3-3"],
-            chapter4: ["4-1", "4-2", "4-3"],
-            // A group name longer than the column, to check the truncation
-            chapter_extra: ["5-1", "5-2", "5-3"],
-          },
-          // Group labels come from option_i18n as well, options fall back to
-          // their own value when no translation is given
-          option_i18n: {
-            chapter1: "Chapter 1",
-            chapter2: "Chapter 2",
-            chapter3: "Chapter 3",
-            chapter4: "Chapter 4",
-            chapter_extra: "Chapter Extra Long Name",
-          },
-        }),
+    Select: makeCard(
+      info("Select", "Select", "dt=select · dt=secondary-select · compact variants · labels from option_i18n"),
+      {
+        Select: {
+          Str: arg("Select", "Str", "select", "auto", {
+            name: "select",
+            option: ["auto", "manual", "disabled"],
+            option_i18n: { auto: "Auto", manual: "Manual", disabled: "Disabled" },
+          }),
+          Int: arg("Select", "Int", "select", 1, { name: "select (int)", option: [1, 2, 3] }),
+          // dt=secondary-select splits the options into groups: the left column
+          // is a navigation aid (it is not stored), only an option commits
+          Chapter: arg("Select", "Chapter", "secondary-select", "2-3", {
+            name: "secondary-select",
+            option_dict: {
+              chapter1: ["1-1", "1-2", "1-3"],
+              chapter2: ["2-1", "2-2", "2-3"],
+              chapter3: ["3-1", "3-2", "3-3"],
+              chapter4: ["4-1", "4-2", "4-3"],
+              // A group name longer than the column, to check the truncation
+              chapter_extra: ["5-1", "5-2", "5-3"],
+            },
+            // Group labels come from option_i18n as well, options fall back to
+            // their own value when no translation is given
+            option_i18n: {
+              chapter1: "Chapter 1",
+              chapter2: "Chapter 2",
+              chapter3: "Chapter 3",
+              chapter4: "Chapter 4",
+              chapter_extra: "Chapter Extra Long Name",
+            },
+          }),
+          // dt=select-compact only picks the input: one option is static, more
+          // options keep the normal select
+          SelectCompactSingle: arg("Select", "SelectCompactSingle", "select-compact", "auto", {
+            name: "select-compact (single)",
+            option: ["auto"],
+            option_i18n: { auto: "Auto" },
+          }),
+          SelectCompactMulti: arg("Select", "SelectCompactMulti", "select-compact", "auto", {
+            name: "select-compact (multi)",
+            option: ["auto", "manual", "disabled"],
+            option_i18n: { auto: "Auto", manual: "Manual", disabled: "Disabled" },
+          }),
+          // dt=secondary-select-compact: one option in total is static, a single
+          // group becomes a plain select with the group name as its heading,
+          // several groups keep the two column secondary select. The group is
+          // the activity date, option_i18n translates it to the activity name.
+          SecondaryCompactSingle: arg("Select", "SecondaryCompactSingle", "secondary-select-compact", "20261221_d3", {
+            name: "secondary-select-compact (single)",
+            option_dict: { "20261221": ["20261221_d3"] },
+            option_i18n: { "20261221": "2026-12-21 活动", "20261221_d3": "D3" },
+          }),
+          SecondaryCompactOneGroup: arg(
+            "Select",
+            "SecondaryCompactOneGroup",
+            "secondary-select-compact",
+            "20261221_d3",
+            {
+              name: "secondary-select-compact (one group)",
+              option_dict: {
+                "20261221": ["20261221_d1", "20261221_d2", "20261221_d3", "20261221_sp"],
+              },
+              option_i18n: {
+                "20261221": "2026-12-21 活动",
+                "20261221_d1": "D1",
+                "20261221_d2": "D2",
+                "20261221_d3": "D3",
+                "20261221_sp": "SP",
+              },
+            },
+          ),
+          SecondaryCompactMultiGroup: arg(
+            "Select",
+            "SecondaryCompactMultiGroup",
+            "secondary-select-compact",
+            "20261221_d3",
+            {
+              name: "secondary-select-compact (multi group)",
+              option_dict: {
+                "20261221": ["20261221_d1", "20261221_d2", "20261221_d3", "20261221_sp"],
+                "20250520": ["20250520_d1", "20250520_d2", "20250520_d3", "20250520_sp"],
+              },
+              option_i18n: {
+                "20261221": "2026-12-21 活动",
+                "20250520": "2025-05-20 活动",
+                "20261221_d1": "D1",
+                "20261221_d2": "D2",
+                "20261221_d3": "D3",
+                "20261221_sp": "SP",
+                "20250520_d1": "D1",
+                "20250520_d2": "D2",
+                "20250520_d3": "D3",
+                "20250520_sp": "SP",
+              },
+            },
+          ),
+          // An empty group is not dropped and counts as a group: this stays a
+          // two column secondary select with the empty group in the left column
+          SecondaryCompactEmptyGroup: arg(
+            "Select",
+            "SecondaryCompactEmptyGroup",
+            "secondary-select-compact",
+            "20261221_d2",
+            {
+              name: "secondary-select-compact (empty group)",
+              option_dict: {
+                "20261221": ["20261221_d1", "20261221_d2"],
+                "20250520": [],
+              },
+              option_i18n: {
+                "20261221": "2026-12-21 活动",
+                "20250520": "2025-05-20 活动",
+                "20261221_d1": "D1",
+                "20261221_d2": "D2",
+              },
+            },
+          ),
+        },
       },
-    }),
+    ),
     CheckboxStatic: makeCard(info("CheckboxStatic", "Checkbox & Static", "dt=checkbox on/off · dt=static read-only"), {
       CheckboxStatic: {
         On: arg("CheckboxStatic", "On", "checkbox", true, { name: "checkbox (on)" }),
@@ -372,6 +470,65 @@
             },
           ),
         },
+        FilterOrderSelectGroup: {
+          // dt=filter-order-select-group: same value as filter-order-select
+          // ("item-option", a primary item is used once), the unused column is
+          // grouped by "option_group"; the group names never enter the value
+          SelectGroup: arg(
+            "FilterOrder",
+            "SelectGroup",
+            "filter-order-select-group",
+            ["PlateT4-gun", "BookT3-red", "Chip"],
+            {
+              name: "filter-order-select-group",
+              help: "The unused column is grouped by option_group; Chip has no secondary options",
+              ...groups({
+                Equipment: ["PlateT4", "PR"],
+                Books: ["BookT3", "CatT3"],
+                Other: ["Chip", "FoodT6"],
+              }),
+              option_dict: {
+                PlateT4: ["gun", "general", "torpedo", "antiair", "plane"],
+                PR: ["neptune", "monarch", "seattle", "georgia"],
+                BookT3: ["red", "blue", "yellow"],
+              },
+              layout: "vert",
+            },
+          ),
+          // Several groups with long group names, a primary that is not in the
+          // definition anymore (Gone-gun), an undeclared secondary
+          // (BookT2-gold), a plain item (Chip) and a long name on both levels
+          SelectGroupEdge: arg(
+            "FilterOrder",
+            "SelectGroupEdge",
+            "filter-order-select-group",
+            [
+              "PlateT4-gun",
+              "Gone-gun",
+              "BookT2-gold",
+              "Chip",
+              "PR-neptune",
+              "GearDesignPlanT3-OrdnanceTestingReportT3",
+            ],
+            {
+              name: "filter-order-select-group (edge)",
+              help: "Gone is not in option_group, BookT2-gold is not declared, Chip has no secondary options, the group names are long",
+              ...groups({
+                "Equipment / Parts": ["PlateT4", "PR", "GearDesignPlanT3"],
+                "Books / Consumables": ["BookT3", "BookT2", "CatT3"],
+                Other: ["Chip", "FoodT6"],
+              }),
+              option_dict: {
+                PlateT4: ["gun", "general", "torpedo", "antiair", "plane"],
+                PR: ["neptune", "monarch", "seattle", "georgia"],
+                BookT3: ["red", "blue", "yellow"],
+                BookT2: ["red", "blue", "yellow"],
+                GearDesignPlanT3: ["OrdnanceTestingReportT3", "DevelopmentMaterialT3"],
+              },
+              layout: "vert",
+            },
+          ),
+        },
         FilterOrderPair: {
           // dt=filter-order-pair: the whole "item-option" is the identity, so
           // several types of one item may be selected at once. The unused column
@@ -444,11 +601,11 @@
         },
         FilterOrderGroup: {
           // dt=filter-order-group: the value is the option itself ("RedT4", not
-          // "BookT4-red"), and options are unique across groups so a stored
-          // option maps back to one group. The unused column groups the
-          // unselected options under their group, the optionCommand are its last
-          // group. BookT4 is fully selected, so its header stays at 0/4 with no
-          // row under it
+          // "BookT4-red"), the display groups come from "option_group" and the
+          // options are unique across groups so a stored option maps back to
+          // one group. The unused column groups the unselected options under
+          // their display group, the optionCommand are its last group. BookT4
+          // is fully selected, so its header stays at 0/4 with no row under it
           Group: arg(
             "FilterOrder",
             "Group",
@@ -457,13 +614,13 @@
             {
               name: "filter-order-group",
               help: "Options are unique across groups and stored as themselves; BookT4 is fully selected and keeps its 0/4 header",
-              option: ["BookT4", "BookT3", "BookT2", "BookT1", "Major", "DailyChip"],
-              option_dict: {
+              ...groups({
                 BookT4: ["SameT4", "RedT4", "BlueT4", "YellowT4"],
                 BookT3: ["SameT3", "RedT3", "BlueT3", "YellowT3"],
                 BookT2: ["SameT2", "RedT2", "BlueT2", "YellowT2"],
                 BookT1: ["SameT1", "RedT1", "BlueT1", "YellowT1"],
-              },
+                Other: ["Major", "DailyChip"],
+              }),
               option_command: ["first"],
               layout: "vert",
             },
@@ -491,13 +648,13 @@
             {
               name: "filter-order-group (edge)",
               help: "RedT4 and BlueT2 repeat, Gone is not an option, reset is not a declared command, the last names are long",
-              option: ["BookT4", "BookT3", "BookT2", "BookT1", "Major", "DailyChip"],
-              option_dict: {
+              ...groups({
                 BookT4: ["SameT4", "RedT4", "BlueT4"],
                 BookT3: ["SameT3", "RedT3", "YellowT3"],
                 BookT2: ["SameT2", "BlueT2"],
                 BookT1: ["SameT1"],
-              },
+                Other: ["Major", "DailyChip"],
+              }),
               option_command: ["first"],
               layout: "vert",
             },

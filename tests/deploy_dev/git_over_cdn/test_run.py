@@ -130,7 +130,12 @@ def write_model_config(run_dir, model, name=FILE):
     """
     folder = f'{run_dir}/config'
     os.makedirs(folder, exist_ok=True)
-    YamlConfig(f'{folder}/{name}', model=GitOverCdnModel).write_data(model)
+    path = f'{folder}/{name}'
+    with logger.mock_capture_writer() as capture:
+        YamlConfig(path, model=GitOverCdnModel).write_data(model)
+    assert capture.concat() == f"""\
+INFO | Write config {path}
+"""
 
 
 def write_config(run_dir, content, name=FILE):
@@ -206,6 +211,18 @@ def write_barrier(workspace):
         b'{"commit":"c2","time":"2020-09-13 12:26:40"}')
 
 
+def write_corrupt_barrier(workspace, content=b'not json'):
+    """
+    Write a barrier file that cannot be decoded as a latest.json barrier.
+
+    Args:
+        workspace (str | PathStr): Folder of the workspace
+        content (bytes): Broken content. Defaults to b'not json'
+    """
+    workspace.makedirs(exist_ok=True)
+    workspace.joinpath(LATEST_FILE).atomic_write(content)
+
+
 def stub_generate(monkeypatch, calls):
     """
     Replace the generation of a config with one that writes a fixed generation.
@@ -263,7 +280,13 @@ class TestRunConfig:
         calls = stub_generate(monkeypatch, [])
         config = read_config(run_dir)
 
-        assert run(GitOverCdnRun(config).run_config()) == INFO
+        with logger.mock_capture_writer() as capture:
+            assert run(GitOverCdnRun(config).run_config()) == INFO
+        assert capture.concat() == f"""\
+============================================= GENERATE =============================================
+INFO | GENERATE
+INFO | Config "{config.file}": the generation is done, version=c2
+"""
         assert calls == [('generate', config)]
         assert fake_run[0].remotes == {}
         assert fake_run[0].dry_runs == [False]
@@ -307,7 +330,13 @@ WARNING | Config "{config.file}": the workspace holds no barrier, the upload is 
         """
         write_config(run_dir, config_content(BROKEN_REMOTES))
         calls = stub_generate(monkeypatch, [])
-        config = read_config(run_dir)
+        path = f'{run_dir}/config/{FILE}'
+        with logger.mock_capture_writer() as capture:
+            config = read_config(run_dir)
+        assert capture.concat() == f"""\
+WARNING | Invalid git-over-cdn config value: ErrorInfoDetail(msg="Invalid value 'cosx' - at `$.Publish[...].Driver`", type=<ErrorType.INVALID_TAG_VALUE>, loc=('Publish', 'cos-main', 'Driver'), ctx=ErrorCtx(), error_value=UNSET, loc_resolved=True, error_value_resolved=False), file={path}
+INFO | Write config {path}
+"""
         assert config.data.Publish == {}
         with pytest.raises(ConfigError, match='Driver'):
             run(GitOverCdnRun(config).run_config(steps=steps))
@@ -319,6 +348,78 @@ WARNING | Config "{config.file}": the workspace holds no barrier, the upload is 
         """The entry of the run directory lists the config folder; the run takes one config."""
         assert not hasattr(GitOverCdnRun, 'iter_config')
         assert not hasattr(GitOverCdnRun, 'run')
+
+
+class TestCorruptBarrier:
+    """A barrier that cannot be decoded is refused with the barrier named."""
+
+    @pytest.mark.parametrize('content', [
+        b'not json',
+        b'{}',
+        b'{"commit": 1, "time": "2020-09-13 12:26:40"}',
+    ])
+    def test_an_upload_with_a_corrupt_barrier_is_refused(
+            self, fs, run_dir, monkeypatch, fake_run, content):
+        """A corrupted barrier is an error that names it, not a missing barrier."""
+        write_config(run_dir, config_content(REMOTES))
+        calls = stub_generate(monkeypatch, [])
+        workspace = workspace_of()
+        write_corrupt_barrier(workspace, content)
+        config = read_config(run_dir)
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ValueError) as e:
+                run(GitOverCdnRun(config).run_config(steps=RunSteps(action=STEP_UPLOAD)))
+        assert str(e.value).startswith(
+            f'Config "{config.file}": the workspace barrier '
+            f'"{workspace.joinpath(LATEST_FILE)}" is corrupt: ')
+        assert capture.concat() == (
+            f'INFO | Config "{config.file}": the generation is skipped\n')
+        assert calls == []
+        assert fake_run == []
+
+    def test_a_planned_upload_with_a_corrupt_barrier_is_refused(
+            self, fs, run_dir, monkeypatch, fake_run):
+        """A planned upload refuses a corrupted barrier too."""
+        write_config(run_dir, config_content(REMOTES))
+        calls = stub_generate(monkeypatch, [])
+        workspace = workspace_of()
+        write_corrupt_barrier(workspace)
+        config = read_config(run_dir)
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ValueError) as e:
+                run(GitOverCdnRun(config).run_config(steps=RunSteps(dry_run=STEP_UPLOAD)))
+        assert str(e.value).startswith(
+            f'Config "{config.file}": the workspace barrier '
+            f'"{workspace.joinpath(LATEST_FILE)}" is corrupt: ')
+        assert capture.concat() == f"""\
+INFO | Config "{config.file}": the generation is skipped
+INFO | Config "{config.file}": the upload is planned, nothing is written
+"""
+        assert calls == []
+        assert fake_run == []
+
+    def test_a_generation_plan_with_a_corrupt_barrier_is_refused(
+            self, fs, run_dir, monkeypatch, fake_run):
+        """A skipped upload that reads the barrier refuses a corrupted one too."""
+        write_config(run_dir, config_content(REMOTES))
+        calls = stub_generate(monkeypatch, [])
+        workspace = workspace_of()
+        write_corrupt_barrier(workspace)
+        config = read_config(run_dir)
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ValueError) as e:
+                run(GitOverCdnRun(config).run_config(steps=RunSteps(dry_run=STEP_GENERATE)))
+        assert str(e.value).startswith(
+            f'Config "{config.file}": the workspace barrier '
+            f'"{workspace.joinpath(LATEST_FILE)}" is corrupt: ')
+        assert capture.concat() == f"""\
+============================================= GENERATE =============================================
+INFO | GENERATE
+INFO | Config "{config.file}": the generation is planned, nothing is written
+INFO | Config "{config.file}": the upload is skipped
+"""
+        assert calls == [('plan', config)]
+        assert fake_run == []
 
 
 class TestTheClone:
@@ -445,6 +546,9 @@ def real_generation(monkeypatch):
 
     monkeypatch.setattr(GitOverCdnRun, '_generate', generate)
     monkeypatch.setattr(GitOverCdnRun, '_plan', plan)
+    # the whole log of a run is asserted: the local generation is warmed in
+    # prepare(), so the completion line stays out of the capture
+    publish_fixtures.prewarm_upload_runs(monkeypatch)
 
 
 def generate_workspace(config):
@@ -508,6 +612,12 @@ INFO | Config "{config.file}": the generation is done, version=c1
 """
 
 
+def generated_workspace_log(config, workspace):
+    """The log of generate_workspace(), the Repo flow without the run wrapper."""
+    lines = generation_log(config, workspace).splitlines()
+    return "\n".join(lines[2:-1]) + "\n"
+
+
 def generation_plan_log(config, workspace):
     """
     The log of one plan of a generation, the whole plan of Repo.
@@ -556,7 +666,10 @@ def upload_log():
 INFO | UPLOAD
 ---------------------- PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN ----------------------
 INFO | PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   PUT     1/4      341.00B c1/c0.zip
 INFO |   PUT     2/4      114.00B c1/info.json
 INFO | [cos-main] {CHANNEL}: version=c1 4 to upload (747.00B), 0 unchanged, 0 to retire (0.00B)
@@ -577,7 +690,10 @@ def upload_plan_log():
 INFO | UPLOAD
 ---------------------- PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN ----------------------
 INFO | PUBLISH LMESZINC_AZURLANEAUTOSCRIPT_MASTER -> COS-MAIN
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   WOULD PUT    1/4      341.00B c1/c0.zip
 INFO |   WOULD PUT    2/4      114.00B c1/info.json
 INFO | [cos-main] {CHANNEL}: version=c1 4 to upload (747.00B), 0 unchanged, 0 to retire (0.00B)
@@ -626,7 +742,9 @@ class TestTheFiveRuns:
         """--action=upload publishes the workspace the disk holds, and generates nothing."""
         write_model_config(run_dir, model_of())
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
             result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(
@@ -655,7 +773,9 @@ class TestTheFiveRuns:
         """--dry-run=upload reports the publication, and sends nothing."""
         write_model_config(run_dir, model_of())
         config = read_config(run_dir)
-        await trio.to_thread.run_sync(generate_workspace, config)
+        with logger.mock_capture_writer() as capture:
+            await trio.to_thread.run_sync(generate_workspace, config)
+        assert capture.concat() == generated_workspace_log(config, workspace_of())
         real_generation(monkeypatch)
         with logger.mock_capture_writer() as capture:
             result = await GitOverCdnRun(config, client=credentials_env.client()).run_config(

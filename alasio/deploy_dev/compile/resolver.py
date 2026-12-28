@@ -17,9 +17,15 @@ The rules it is built on:
   first when it still satisfies the requirements, which is what keeps a
   recompile from moving every distribution at once (the behaviour of
   pip-compile and of uv);
-- **a wheel of the target, always**: a version the target interpreter cannot
-  install is not a candidate, see alasio.deploy_dev.compile.candidates. A
-  compile produces the versions pip installs, and it builds no sdist;
+- **a wheel of the target, always**: a version a fork of the compile can
+  install is a candidate, see alasio.deploy_dev.compile.candidates. A
+  compile produces the versions pip installs on Windows, Linux and macOS
+  (x64 and arm64), and it builds no sdist of its own; a dependency only some
+  of the forks can install is only needed on those forks (its marker says so);
+- **one version per name**: the forks of a compile share one pin per name.
+  A marker only says on which forks a name is needed, never that two forks
+  take two versions of it; when the constraints of the forks have no version
+  in common the resolution fails, see alasio.deploy_dev.compile.markers;
 - **the requirements of a version are read once**: the METADATA of
   ``(index, name, version)`` is cached by the provider, so a version tried
   twice (by backtracking, or by a second parent) costs no request;
@@ -53,6 +59,7 @@ from typing import Dict, Tuple
 
 import trio
 from msgspec import Struct
+from msgspec.structs import replace
 
 try:
     BaseExceptionGroup
@@ -63,7 +70,8 @@ from alasio.deploy.pip_download._version import InvalidVersion, Version
 from alasio.deploy.pip_download.pypi_file import WheelNotFoundError
 from alasio.deploy_dev.compile.candidates import sdist_versions_of, versions_of
 from alasio.deploy_dev.compile.errors import CompileError
-from alasio.deploy_dev.compile.requirement import compile_environment, dependencies_of
+from alasio.deploy_dev.compile.markers import Forks, conjoin_markers, disjoin_markers, marker_forks
+from alasio.deploy_dev.compile.requirement import dependencies_of
 from alasio.deploy_dev.metadata import MetadataError, readable_wheels
 from alasio.logger import logger
 
@@ -98,11 +106,14 @@ class Resolution(Struct):
             that asked for it, the ``# via`` annotation of the lock
         extras (Dict[str, Tuple[str, ...]]): PEP 503 name -> the extras that
             were expanded for it
+        markers (Dict[str, str]): PEP 503 name -> the system marker text of the
+            pin, '' when the pin applies on every fork of the compile
     """
     pins: Dict[str, str] = {}
     sources: Dict[str, str] = {}
     parents: Dict[str, Tuple[str, ...]] = {}
     extras: Dict[str, Tuple[str, ...]] = {}
+    markers: Dict[str, str] = {}
 
 
 class _Conflict:
@@ -140,11 +151,13 @@ class _State:
         sources (dict[str, str]): The index the pinned version was read from
         parents (dict[str, set[str]]): Who asked for a name
         extras (dict[str, set[str]]): The extras asked for a name
+        supports (dict[str, frozenset[str]]): The forks the pinned version of a
+            name can install on
         expanded (dict[str, set[str]]): The extras whose dependencies were
             already added
     """
 
-    __slots__ = ('constraints', 'expanded', 'extras', 'parents', 'pins', 'sources')
+    __slots__ = ('constraints', 'expanded', 'extras', 'parents', 'pins', 'sources', 'supports')
 
     def __init__(self, roots):
         """
@@ -154,6 +167,7 @@ class _State:
         self.constraints = {}
         self.pins = {}
         self.sources = {}
+        self.supports = {}
         self.parents = {}
         self.extras = {}
         self.expanded = {}
@@ -181,6 +195,7 @@ class _State:
         """
         self.pins[name] = candidate.version
         self.sources[name] = candidate.source
+        self.supports[name] = frozenset(candidate.forks)
 
     def unresolved(self):
         """
@@ -255,7 +270,8 @@ class Resolver:
     """
 
     def __init__(self, provider, indexes, target, existing=None, resolution='highest',
-                 sources=None, max_candidates=MAX_CANDIDATES, max_backtracks=MAX_BACKTRACKS):
+                 sources=None, max_candidates=MAX_CANDIDATES, max_backtracks=MAX_BACKTRACKS,
+                 forks=None):
         """
         Args:
             provider (MetadataProvider): The reader of the index pages and the
@@ -274,6 +290,8 @@ class Resolver:
                 MAX_CANDIDATES
             max_backtracks (int): The backtracking steps one resolution may
                 take. Defaults to MAX_BACKTRACKS
+            forks (Iterable[str] | None): Names of the forks the lock resolves
+                for, None for every fork of Forks.forks. Defaults to None
         """
         if resolution not in ('highest', 'lowest'):
             raise ValueError(
@@ -286,7 +304,14 @@ class Resolver:
         self.declared_sources = dict(sources or {})
         self.max_candidates = max(int(max_candidates), 1)
         self.max_backtracks = max(int(max_backtracks), 0)
-        self.environment = compile_environment(target)
+        # the forks of the compile: the PEP 508 environments of the markers
+        # and the wheel tag targets of the candidates
+        self.environments = Forks.environments(target, forks)
+        self.targets = Forks.targets(target, forks)
+        self._marker_forks = {}  # {marker text: frozenset[str] of fork names}
+        # the candidates whose missing forks were already reported, so a
+        # backtracking step or a second decision does not repeat the warning
+        self._warned_forks = set()  # {(name, version)}
         # the answers of the run, the provider caches the requests themselves
         self._pages = {}        # {name: [(Index, PackageIndex)]}
         self._page_errors = {}  # {name: [(Index, error)]}
@@ -455,7 +480,52 @@ class Resolver:
             sources={name: state.sources[name] for name in names},
             parents={name: tuple(sorted(state.parents.get(name, ()))) for name in names},
             extras={name: tuple(sorted(state.extras.get(name, ()))) for name in names},
+            markers={name: self._condition_of(state, name) for name in names},
         )
+
+    def _forks_of(self, marker):
+        """
+        The forks a simplified system marker applies to.
+
+        Args:
+            marker (str): Marker text, '' for every fork
+
+        Returns:
+            frozenset[str]: The names of the forks the marker applies to
+        """
+        cached = self._marker_forks.get(marker)
+        if cached is None:
+            cached = self._marker_forks[marker] = marker_forks(marker, self.environments)
+        return cached
+
+    def _required_forks(self, specs):
+        """
+        The forks a name is required on, the union over its constraints.
+
+        Args:
+            specs (Iterable[RequirementSpec]): The requirements of the name
+
+        Returns:
+            frozenset[str]: The names of the forks
+        """
+        forks = frozenset()
+        for spec in specs:
+            forks = forks | self._forks_of(spec.marker)
+        return forks
+
+    def _condition_of(self, state, name):
+        """
+        The condition a name applies under: the OR of its constraints.
+
+        Args:
+            state (_State): The state of the run
+            name (str): PEP 503 name
+
+        Returns:
+            str: The marker text, '' when the name applies on every fork
+        """
+        return disjoin_markers(
+            spec.marker for spec in state.constraints.get(name, ()))
 
     """
     The expansion of a pinned version
@@ -493,13 +563,34 @@ class Resolver:
                         name, f'the metadata of "{name}=={version}" cannot be read')
                     continue
                 for spec in specs:
+                    # the condition of the parent applies to its children: a
+                    # requirement of a dependency that is only needed on Windows
+                    # is itself only needed on Windows
+                    marker = conjoin_markers(
+                        self._condition_of(state, name), spec.marker)
+                    if marker != spec.marker:
+                        spec = replace(spec, marker=marker)
                     state.add(spec)
                     pinned = state.pins.get(spec.name)
-                    if pinned is not None and not self._satisfies(spec, pinned):
+                    if pinned is None:
+                        continue
+                    if not self._satisfies(spec, pinned):
                         conflict = conflict or _Conflict(
                             spec.name,
                             f'"{name}=={version}" requires "{spec.name}{spec.specifier}", '
                             f'the pinned version is "{pinned}"',
+                            spec.origin)
+                        continue
+                    # one version per name: the pinned version has to install
+                    # on every fork the name is now required on
+                    required = self._required_forks(state.constraints[spec.name])
+                    missing = required - state.supports.get(spec.name, frozenset())
+                    if missing:
+                        conflict = conflict or _Conflict(
+                            spec.name,
+                            f'{name}=={version} requires {spec.name} on '
+                            f'{", ".join(sorted(missing))}, but {spec.name}=={pinned} '
+                            f'cannot be installed on those systems',
                             spec.origin)
                 state.expanded.setdefault(name, set()).update(extras)
             if conflict is not None:
@@ -549,7 +640,7 @@ class Resolver:
                 return
             try:
                 specs = dependencies_of(
-                    meta.requires_dist, extras, self.environment, name)
+                    meta.requires_dist, extras, self.environments, name)
             except CompileError as e:
                 failures.append((name, version, source, e))
                 nursery.cancel_scope.cancel()
@@ -644,12 +735,66 @@ class Resolver:
                 every name of the frontier is decided
         """
         for name in names:
-            candidates = self._candidates(name, state.constraints.get(name, ()))
+            specs = state.constraints.get(name, ())
+            candidates = self._candidates(name, specs, warn=True)
             if not candidates:
-                return _Conflict(name, f'no version of "{name}" matches its requirements')
+                return _Conflict(name, self._no_candidate_reason(name, specs))
             decisions.append(_Decision(name, candidates))
             state.pin(name, candidates[0])
         return None
+
+    def _warn_skipped_forks(self, name, required, skipped, chosen):
+        """
+        Report the versions a constraint allows but the forks of the run do not.
+
+        A version that is preferred over the chosen one but lacks a wheel (or
+        source distribution) of a required fork is a potential downgrade of the
+        pin; the warning names the version, the missing forks and the version
+        that is selected instead. A skipped version the resolution would not
+        have chosen anyway (lower than the chosen pin when resolving highest)
+        is not reported, and each version is reported once per run.
+
+        Args:
+            name (str): PEP 503 name
+            required (frozenset[str]): The forks the name is required on
+            skipped (list[Candidate]): The candidates that failed the fork
+                filter, in the order of the resolution preference
+            chosen (Candidate): The candidate the resolution selects
+        """
+        for candidate in skipped:
+            if self.resolution == 'highest':
+                preferred = candidate.key > chosen.key
+            else:
+                preferred = candidate.key < chosen.key
+            if not preferred:
+                continue
+            key = (name, candidate.version)
+            if key in self._warned_forks:
+                continue
+            self._warned_forks.add(key)
+            missing = required - frozenset(candidate.forks)
+            logger.warning(
+                f'Skipping "{name}=={candidate.version}": not installable on every required '
+                f'system (missing {", ".join(sorted(missing))}); selecting '
+                f'"{name}=={chosen.version}"')
+
+    def _no_candidate_reason(self, name, specs):
+        """
+        Why no candidate is left for a requirement.
+
+        Args:
+            name (str): PEP 503 name
+            specs (Iterable[RequirementSpec]): The requirements of the name
+
+        Returns:
+            str: The reason, naming the systems when the forks are the cause
+        """
+        if self._candidates(name, specs, check_forks=False):
+            forks = self._required_forks(specs)
+            return (
+                f'no version of "{name}" is installable on every required system: '
+                f'{", ".join(sorted(forks))}')
+        return f'no version of "{name}" matches its requirements'
 
     async def _prefetch(self, names):
         """
@@ -802,7 +947,7 @@ class Resolver:
             extras.update(state.extras.get(name, ()))
             meta = await self.provider.metadata(name, candidate.version, candidate.source)
             for child in dependencies_of(
-                meta.requires_dist, extras, self.environment, name
+                meta.requires_dist, extras, self.environments, name
             ):
                 if child.name in state.pins:
                     continue
@@ -897,13 +1042,17 @@ class Resolver:
         primary = [index for index in self.indexes if index.primary]
         return extra + primary
 
-    def _candidates(self, name, specs):
+    def _candidates(self, name, specs, check_forks=True, warn=False):
         """
         The candidates of one requirement, most preferred first.
 
         The constraints of every parent are intersected, the existing pin is
         moved first when it still satisfies them, and the prereleases are only
-        offered when a constraint names one (PEP 440).
+        offered when a constraint names one (PEP 440). A candidate has to be
+        installable on every fork the name is required on: the pin is one
+        version for all of them. With warn, a candidate skipped for missing
+        forks that the resolution would have preferred is reported, see
+        _warn_skipped_forks.
 
         The pages of the name are read already: the caller decided the name
         from the frontier, which read them (see _frontier).
@@ -911,6 +1060,10 @@ class Resolver:
         Args:
             name (str): PEP 503 name
             specs (Iterable[RequirementSpec]): The requirements of the name
+            check_forks (bool): False to skip the fork availability filter,
+                for the conflict report. Defaults to True
+            warn (bool): True to report the preferred candidates the fork
+                filter skipped. Defaults to False (the speculative walk)
 
         Returns:
             list[Candidate]: The candidates to try, most preferred first
@@ -921,6 +1074,7 @@ class Resolver:
         versions = self._versions_of(name)
         specs = list(specs)
         specifier = self._specifier_of(name, specs)
+        required = self._required_forks(specs) if check_forks else frozenset()
         # a constraint that names a prerelease asks for one, and every other
         # constraint of the name then considers them (PEP 440)
         prereleases = False
@@ -933,12 +1087,16 @@ class Resolver:
                 raise CompileError(str(e)) from None
 
         out = []
+        skipped = []
         for candidate in versions:
             if candidate.prerelease and not prereleases:
                 continue
             if specifier is not None and not specifier.contains(
                 candidate.version, prereleases=prereleases
             ):
+                continue
+            if check_forks and not required.issubset(candidate.forks):
+                skipped.append(candidate)
                 continue
             out.append(candidate)
         if self.resolution == 'lowest':
@@ -952,6 +1110,8 @@ class Resolver:
                     break
         if len(out) > self.max_candidates:
             out = out[:self.max_candidates]
+        if warn and skipped and out:
+            self._warn_skipped_forks(name, required, skipped, out[0])
         return out
 
     def _versions_of(self, name):
@@ -968,7 +1128,7 @@ class Resolver:
         if cached is not None:
             return cached
         pages = self._pages.get(name, [])
-        candidates = versions_of(name, pages, self.target)
+        candidates = versions_of(name, pages, self.targets)
         self._versions[name] = candidates
         return candidates
 
@@ -1047,7 +1207,8 @@ class Resolver:
         # every requirement of the name: the chain a reader has to see to know
         # which declaration to change
         for spec in specs[:5]:
-            lines.append(f'  required by: {spec.origin} -> {name}{spec.specifier}')
+            marker = f' ; {spec.marker}' if spec.marker else ''
+            lines.append(f'  required by: {spec.origin} -> {name}{spec.specifier}{marker}')
         if conflict.reason:
             lines.append(f'  {conflict.reason}')
         available = self._versions.get(name) or []

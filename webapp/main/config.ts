@@ -62,14 +62,112 @@ function findConfigFile(startPath: string): {
 }
 
 /**
+ * Adapt the configured Python executable name to the current platform.
+ *
+ * The deploy config defaults to the Windows name `./toolkit/python.exe` on
+ * every platform. One toolkit layout is shared across platforms, so the
+ * configured value may omit or include the `.exe` suffix:
+ *
+ * - Windows: the interpreter is `python.exe`, a trailing `.exe` is kept and
+ *   appended when the configured name has none;
+ * - macOS / Linux: the interpreter has no suffix, a trailing `.exe` is
+ *   dropped.
+ *
+ * @param value Configured PythonExecutable value
+ * @param platform Current platform, defaults to `process.platform`
+ * @returns Path of the Python executable for the platform
+ */
+export function platformPythonExecutable(value: string, platform: NodeJS.Platform = process.platform): string {
+  const hasExeSuffix = value.toLowerCase().endsWith(".exe");
+  if (platform === "win32") {
+    return hasExeSuffix ? value : `${value}.exe`;
+  }
+  return hasExeSuffix ? value.slice(0, -4) : value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+/**
+ * Parse a deploy config document into its validated shape.
+ *
+ * An invalid YAML document or a non-mapping root yields an empty config.
+ * Values of unexpected types are dropped, so the loader sees the same shape
+ * it always expected while malformed files can no longer throw or inject
+ * invalid values.
+ *
+ * Args:
+ *     content (str): Raw YAML file content
+ *
+ * Returns:
+ *     DeployConfig: Validated sections, empty when nothing usable exists
+ */
+function parseDeployConfig(content: string): DeployConfig {
+  let document: unknown;
+  try {
+    document = yaml.load(content);
+  } catch {
+    return {};
+  }
+  if (!isRecord(document)) return {};
+
+  const python = isRecord(document.Python) ? document.Python : {};
+  const backend = isRecord(document.Backend) ? document.Backend : {};
+  const webapp = isRecord(document.Webapp) ? document.Webapp : {};
+
+  return {
+    Python: {
+      PythonExecutable: typeof python.PythonExecutable === "string" ? python.PythonExecutable : undefined,
+    },
+    Backend: {
+      Host: typeof backend.Host === "string" ? backend.Host : undefined,
+      Port: isValidPort(backend.Port) ? backend.Port : undefined,
+    },
+    Webapp: {
+      Lang: typeof webapp.Lang === "string" ? webapp.Lang : undefined,
+      Theme: typeof webapp.Theme === "string" ? webapp.Theme : undefined,
+      DpiScaling: typeof webapp.DpiScaling === "boolean" ? webapp.DpiScaling : undefined,
+    },
+  };
+}
+
+/**
+ * Reset every field loadConfig() derives from deploy.yaml.
+ *
+ * loadConfig() can be called again from the error page retry, so a failed or
+ * moved config must never keep values from a previous load.
+ */
+function resetConfigState(): void {
+  appState.pythonExecutable = "";
+  appState.rootPath = "";
+  appState.backendHost = "0.0.0.0";
+  appState.backendPort = 22267;
+  appState.isFirstTimeSetup = false;
+  appState.templatePath = undefined;
+  appState.deployPath = undefined;
+  appState.configError = undefined;
+  appState.configLang = "system";
+  appState.configTheme = "system";
+  appState.dpiScaling = true;
+}
+
+/**
  * Load the deploy config into the AppState singleton.
  *
  * On success the startup config and the persistent Webapp.Lang/Theme
  * values are written into appState and appState.configError is cleared.
- * On failure only appState.configError is set; the caller routes to the
- * error page.
+ * On failure the config fields keep their defaults (previous values are
+ * cleared first) and only appState.configError is set; the caller routes to
+ * the error page. The function is safe to call again to reload deploy.yaml.
  */
 export function loadConfig(): void {
+  resetConfigState();
+
   // Start from the directory of the electron binary and walk upward to locate
   // the project root. process.cwd() must not be used: the app may be started
   // by a scheduled task with an unrelated working directory, which would make
@@ -93,8 +191,19 @@ export function loadConfig(): void {
   const configFilePath = deployPath || templatePath!;
   const rootPath = path.dirname(path.dirname(configFilePath));
 
-  const configContent = fs.readFileSync(configFilePath, "utf-8");
-  const config = yaml.load(configContent) as DeployConfig;
+  let configContent: string;
+  try {
+    configContent = fs.readFileSync(configFilePath, "utf-8");
+  } catch {
+    appState.configError = {
+      type: "ConfigNotFound",
+      currentPath: startPath,
+    };
+    return;
+  }
+
+  // An empty, malformed or non-mapping document has no usable sections.
+  const config = parseDeployConfig(configContent);
 
   // Get Python executable.
   // No default fallback (e.g. 'python' from PATH): mixing in the system
@@ -110,10 +219,13 @@ export function loadConfig(): void {
   }
 
   // Resolve relative paths against the project root, never against the
-  // process working directory.
-  const pythonExecutable = path.isAbsolute(pythonExecutableRaw)
-    ? pythonExecutableRaw
-    : path.join(rootPath, pythonExecutableRaw);
+  // process working directory. The Python executable is adapted to the
+  // platform first: `./toolkit/python.exe` in the default config resolves to
+  // `./toolkit/python` on macOS and Linux.
+  const pythonExecutablePath = platformPythonExecutable(pythonExecutableRaw);
+  const pythonExecutable = path.isAbsolute(pythonExecutablePath)
+    ? pythonExecutablePath
+    : path.join(rootPath, pythonExecutablePath);
 
   // Verify Python executable exists
   if (!fs.existsSync(pythonExecutable)) {

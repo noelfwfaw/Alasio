@@ -231,7 +231,10 @@ class TestAssetDataLoad:
         project = project_root(fs)
         fs.create_file(project.joinpath('assets/share/a/X.png'), contents=b'broken')
         data = build_data(project, [('share', 'assets/share/a/X.png')])
-        data.load()
+        with logger.mock_capture_writer() as capture:
+            data.load()
+        assert capture.concat() == (
+            f'WARNING | {project.joinpath("assets/share/a/X.png")}: Empty image after cv2.imdecode\n')
         assert data.area == ()
         assert data.color == ()
         assert data.button == ()
@@ -268,7 +271,7 @@ class TestAssetDataPopulateSearch:
         data.populate_search()
         # area outset by ASSETS_SEARCH_OUTSET, then limited in the screen
         assert isinstance(data.search, Area)
-        assert data.search == (0, 0, 35, 20)
+        assert data.search == Area(0, 0, 35, 20)
 
     def test_search_outset(self, fs):
         project = project_root(fs)
@@ -277,7 +280,7 @@ class TestAssetDataPopulateSearch:
         data = build_data(project, [('share', 'assets/share/a/X.png')])
         data.load()
         data.populate_search()
-        assert data.search == (20, 20, 80, 80)
+        assert data.search == Area(20, 20, 80, 80)
 
     def test_raw_search_is_kept(self, fs, small_resolution):
         project = project_root(fs)

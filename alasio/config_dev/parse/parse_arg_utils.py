@@ -24,8 +24,11 @@ from alasio.config_dev.parse.base import DefinitionError
 # so these datatypes have no range at all.
 TYPE_ARG_LITERAL = frozenset((
     'static',
-    'select', 'radio', 'secondary-select',
-    'filter-order', 'filter-order-select', 'filter-order-pair', 'filter-order-group',
+    'select', 'select-compact',
+    'radio',
+    'secondary-select', 'secondary-select-compact',
+    'filter-order', 'filter-order-select', 'filter-order-select-group',
+    'filter-order-pair', 'filter-order-group',
 ))
 
 # Msgspec range constraints of an arg, in the order they are reported

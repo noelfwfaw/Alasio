@@ -54,6 +54,12 @@ Repo:
   Repo: StarRailCopilot
   Branch: master
 """
+START_LOG = """\
++==================================================================================================+
+|                                              START                                               |
++==================================================================================================+
+INFO | START
+"""
 
 
 @pytest.fixture
@@ -197,8 +203,13 @@ class TestIterConfig:
         # a pack config written before the field existed
         write_config(run_dir, THIRD, PACK_CONTENT.replace('AzurLaneAutoScript', 'Alasio').replace(
             'Type: pack\n', ''))
-        PackRepoConfig.write_template()
-        GitOverCdnConfig.write_template()
+        with logger.mock_capture_writer() as capture:
+            PackRepoConfig.write_template()
+            GitOverCdnConfig.write_template()
+        assert capture.concat() == f"""\
+INFO | Write config {run_dir}/config/template.yaml
+INFO | Write config {run_dir}/config/template_git.yaml
+"""
         assert list(DeployServer().iter_config()) == [
             (THIRD, 'pack'), (PACK_FILE, 'pack'), (GIT_FILE, 'git')]
 
@@ -429,7 +440,20 @@ class TestRunConfig:
         fs.create_file(workspace.joinpath('manifest.json'), contents='{}')
         calls = []
         use_servers(monkeypatch, calls)
-        _run(DeployServer().run())
+        with logger.mock_capture_writer() as capture:
+            _run(DeployServer().run())
+        assert capture.concat() == f"""\
+INFO | Write config {run_dir}/config/template.yaml
+INFO | Write config {run_dir}/config/template_git.yaml
+INFO | Write config {run_dir}/config/LmeSzinc_AzurLaneAutoScript_master.yaml
+INFO | Running 1 config of "{run_dir}"
++==================================================================================================+
+|                  RUNNING PACK CONFIG "LMESZINC_AZURLANEAUTOSCRIPT_MASTER.YAML"                   |
++==================================================================================================+
+INFO | RUNNING PACK CONFIG "LMESZINC_AZURLANEAUTOSCRIPT_MASTER.YAML"
+INFO | Config "LmeSzinc_AzurLaneAutoScript_master.yaml" done
+INFO | Ran 1 config: 1 done, 0 failed
+"""
         assert [(kind, repo) for kind, repo, _ in calls] == [('pack', 'AzurLaneAutoScript')]
 
 
@@ -483,6 +507,7 @@ class TestRun:
         assert GIT_FILE.upper() in log
         assert PACK_FILE.upper() not in log
 
+    @pytest.mark.writes_log_file
     def test_each_config_writes_its_own_log_file(self, fs, run_dir, monkeypatch):
         """Every config writes a log file of its own, named after the config.
 
@@ -641,6 +666,66 @@ WARNING | No config file in "{run_dir}/config", copy "template.yaml" or "templat
 """
 
 
+class TestConfigUpdate:
+    """A valid config file written by an older model is updated before it runs."""
+
+    def test_an_old_pack_config_is_updated(self, fs, run_dir, monkeypatch):
+        """A valid pack config gains the fields and help comments of the current model."""
+        make_pack(run_dir)
+        calls = []
+        use_servers(monkeypatch, calls)
+        with logger.mock_capture_writer() as capture:
+            _run(DeployServer().run())
+        file = f'{run_dir}/config/{PACK_FILE}'
+        expected = PackRepoConfig.from_source(
+            PACK_CONTENT.encode('utf-8'), PACK_FILE).formatted_text()
+        assert PathStr.new(file).atomic_read_text() == expected
+        assert f'INFO | Write config {file}' in capture.concat()
+        assert calls == [('pack', 'AzurLaneAutoScript', None)]
+
+    def test_an_old_git_config_is_updated(self, fs, run_dir, monkeypatch):
+        """A valid git config gains the fields and help comments of the current model."""
+        make_git(run_dir)
+        calls = []
+        use_servers(monkeypatch, calls)
+        with logger.mock_capture_writer() as capture:
+            _run(DeployServer().run())
+        file = f'{run_dir}/config/{GIT_FILE}'
+        expected = GitOverCdnConfig.from_source(
+            GIT_CONTENT.encode('utf-8'), GIT_FILE).formatted_text()
+        assert PathStr.new(file).atomic_read_text() == expected
+        assert f'INFO | Write config {file}' in capture.concat()
+        assert calls == [('git', 'StarRailCopilot', None)]
+
+    def test_an_up_to_date_config_is_not_rewritten(self, fs, run_dir, monkeypatch):
+        """A config already in the model format is left untouched and not logged."""
+        text = PackRepoConfig.from_source(
+            PACK_CONTENT.encode('utf-8'), PACK_FILE).formatted_text()
+        write_config(run_dir, PACK_FILE, text)
+        calls = []
+        use_servers(monkeypatch, calls)
+        file = f'{run_dir}/config/{PACK_FILE}'
+        with logger.mock_capture_writer() as capture:
+            _run(DeployServer().run())
+        assert PathStr.new(file).atomic_read_text() == text
+        assert f'Write config {file}' not in capture.concat()
+
+    def test_only_the_selected_config_is_updated(self, fs, run_dir, monkeypatch):
+        """--config updates the config of the call and leaves the others as written."""
+        make_pack(run_dir)
+        make_git(run_dir)
+        calls = []
+        use_servers(monkeypatch, calls)
+        pack_path = PathStr.new(f'{run_dir}/config/{PACK_FILE}')
+        git_path = PathStr.new(f'{run_dir}/config/{GIT_FILE}')
+        with logger.mock_capture_writer():
+            _run(DeployServer().run(files=[GIT_FILE]))
+        assert git_path.atomic_read_text() == GitOverCdnConfig.from_source(
+            GIT_CONTENT.encode('utf-8'), GIT_FILE).formatted_text()
+        assert pack_path.atomic_read_text() == PACK_CONTENT
+        assert calls == [('git', 'StarRailCopilot', None)]
+
+
 class TestLogBarrier:
     """The url of the barrier of a workspace, by the barrier it holds."""
 
@@ -704,7 +789,10 @@ def root(fs, monkeypatch):
     # the undecorated check: the decorator keeps the first result of the
     # process, and every test of this file needs its own
     monkeypatch.setattr(main_module, 'check_run_dir', check_run_dir.__wrapped__)
-    return root
+    original_traceback_locals = logger.show_traceback_locals
+    yield root
+    # main() mutes traceback locals for the process: restore the default
+    logger.mute_traceback_locals(not original_traceback_locals)
 
 
 def run_cli(monkeypatch, argv):
@@ -847,7 +935,9 @@ class TestCliRoot:
     def test_a_run_directory_is_accepted(self, root, monkeypatch):
         """A usable root reaches the run of the configs."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--root', str(root)]) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--root', str(root)]) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', None, RunSteps())]
 
     def test_the_root_is_set_before_the_first_log(self, root, monkeypatch):
@@ -868,22 +958,55 @@ class TestCliExitCode:
     def test_a_successful_run_exits_zero(self, root, monkeypatch):
         """Every config published: 0."""
         stub_server(monkeypatch)
-        assert run_cli(monkeypatch, []) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, []) is None
+        assert capture.concat() == START_LOG
 
     def test_a_config_error_exits_two(self, root, monkeypatch):
         """A value the operator has to edit: 2."""
         stub_server(monkeypatch, error=ConfigError('Empty Author'))
-        assert run_cli(monkeypatch, []) == 2
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, []) == 2
+        assert capture.concat() == START_LOG + 'ERROR | ConfigError: Empty Author\n'
 
     def test_a_retryable_failure_exits_one(self, root, monkeypatch):
         """A failure a later run may not see: 1."""
         stub_server(monkeypatch, error=RunError([('a.yaml', 'connection reset')]))
-        assert run_cli(monkeypatch, []) == 1
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, []) == 1
+        assert capture.concat() == START_LOG + 'ERROR | RunError: Failed to run 1 config: a.yaml\n'
 
     def test_a_root_that_vanished_exits_two(self, root, monkeypatch):
         """A root that stops being usable during the run is not a retry."""
         stub_server(monkeypatch, error=RunDirError('Run directory was removed'))
-        assert run_cli(monkeypatch, []) == 2
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, []) == 2
+        assert capture.concat() == START_LOG + 'ERROR | RunDirError: Run directory was removed\n'
+
+
+class TestCliTracebackLocals:
+    """Deploy logs may be published: exception tracebacks leave locals out."""
+
+    def test_a_failed_config_hides_traceback_locals(self, root, monkeypatch):
+        """A failure logged by the run does not print the locals of its frames."""
+        secret = 'DUMMY_COS_SECRET_KEY_ABCDEFGHIJKLMNOP'
+        make_pack(root)
+        use_memory_lock(monkeypatch)
+
+        class FailingRun:
+            def __init__(self, config, client=None):
+                self.config = config
+
+            async def run_config(self, steps=None):
+                secret_key = secret
+                raise RuntimeError('network down')
+
+        monkeypatch.setitem(main_module.SERVERS, 'pack', (PackRepoConfig, FailingRun))
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, []) == 1
+        assert capture.fd.any_contains('RuntimeError: network down')
+        assert not capture.fd.any_contains(secret)
+        assert not capture.backend.any_contains(secret)
 
 
 class TestConfigFilename:
@@ -910,13 +1033,17 @@ class TestCliArguments:
     def test_the_dry_run_reaches_the_run(self, root, monkeypatch):
         """--dry-run names the step it plans."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--dry-run=generate']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--dry-run=generate']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', None, RunSteps(dry_run=STEP_GENERATE))]
 
     def test_the_dry_run_of_the_other_step(self, root, monkeypatch):
         """The upload is the other step a plan may name."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--dry-run=upload']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--dry-run=upload']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', None, RunSteps(dry_run=STEP_UPLOAD))]
 
     def test_a_dry_run_without_a_step(self, root, monkeypatch):
@@ -929,11 +1056,12 @@ class TestCliArguments:
     def test_the_action_of_one_step(self, root, monkeypatch):
         """--action runs the step it names, and only that one."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--action=generate']) is None
-        assert calls == [('run', None, RunSteps(action=STEP_GENERATE))]
-        calls.clear()
-        assert run_cli(monkeypatch, ['--action=upload']) is None
-        assert calls == [('run', None, RunSteps(action=STEP_UPLOAD))]
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--action=generate']) is None
+            assert calls == [('run', None, RunSteps(action=STEP_GENERATE))]
+            calls.clear()
+            assert run_cli(monkeypatch, ['--action=upload']) is None
+        assert capture.concat() == START_LOG * 2
 
     def test_an_action_and_a_dry_run_are_exclusive(self, root, monkeypatch):
         """One run either runs a step or plans one, never both."""
@@ -951,19 +1079,25 @@ class TestCliArguments:
     def test_the_run_command(self, root, monkeypatch):
         """run is the default command, and it can be named."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['run']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['run']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', None, RunSteps())]
 
     def test_the_config_of_the_run(self, root, monkeypatch):
         """--config names one config, by the name the config folder shows."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--config', 'alas_master']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--config', 'alas_master']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', ['alas_master.yaml'], RunSteps())]
 
     def test_the_config_with_its_suffix(self, root, monkeypatch):
         """The suffix of the file may be written out."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['--config', 'alas_master.yaml']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['--config', 'alas_master.yaml']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('run', ['alas_master.yaml'], RunSteps())]
 
     def test_the_config_of_serve(self, root, monkeypatch):
@@ -985,13 +1119,17 @@ class TestCliArguments:
     def test_the_serve_command(self, root, monkeypatch):
         """serve binds the host and the port of the command line."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['serve', '--host', '0.0.0.0', '--port', '8123']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['serve', '--host', '0.0.0.0', '--port', '8123']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('serve', '0.0.0.0', 8123)]
 
     def test_the_serve_defaults(self, root, monkeypatch):
         """serve binds the loopback address and port 8000 by default."""
         calls = stub_server(monkeypatch)
-        assert run_cli(monkeypatch, ['serve']) is None
+        with logger.mock_capture_writer() as capture:
+            assert run_cli(monkeypatch, ['serve']) is None
+        assert capture.concat() == START_LOG
         assert calls == [('serve', '127.0.0.1', 8000)]
 
     def test_an_unknown_argument(self, root, monkeypatch):

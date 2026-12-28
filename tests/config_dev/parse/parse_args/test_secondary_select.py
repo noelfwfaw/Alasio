@@ -50,7 +50,7 @@ option_dict:
   chapter1: [1-1, 1-2]
   chapter2: [2-1, 2-2]
 """)
-        assert arg.get_literal_groups() == [['1-1', '1-2'], ['2-1', '2-2']]
+        assert arg.get_literal_groups() == {'chapter1': ['1-1', '1-2'], 'chapter2': ['2-1', '2-2']}
         assert arg.get_literal() == "t.Literal['1-1', '1-2', '2-1', '2-2']"
         assert arg.get_anno(literal_ref='LITERAL_Campaign_Name') == 'LITERAL_Campaign_Name'
 
@@ -187,25 +187,29 @@ option_dict:
 
 
 class TestSecondarySelectWidth:
-    """Widths are multiples of one input box, defaulting to group 0.65, option 1."""
+    """Widths are multiples of one input box, defaulting to group 0.65, option 1.
 
-    def test_default_width(self):
+    A width left at the defaults stays unset, the frontend falls back to the
+    default columns when the config json has no "width".
+    """
+
+    def test_default_width_is_not_stored(self):
         arg = parse_arg("""\
 dt: secondary-select
 value: 1-1
 option_dict:
   chapter1: [1-1, 1-2]
 """)
-        assert arg.width == {'group': 0.65, 'option': 1}
-        assert arg.to_dict()['width'] == {'group': 0.65, 'option': 1}
+        assert arg.width is UNSET
+        assert 'width' not in arg.to_dict()
 
     @pytest.mark.parametrize('width, expected', [
-        ({'group': 0.65, 'option': 1}, {'group': 0.65, 'option': 1}),
         ({'group': 1, 'option': 2}, {'group': 1, 'option': 2}),
-        ({'group': 1.5}, {'group': 1.5, 'option': 1}),
-        ({'option': 2.5}, {'group': 0.65, 'option': 2.5}),
-        ({'group': 0, 'option': 5}, {'group': 0, 'option': 5}),
-    ], ids=['default', 'int', 'group-only', 'option-only', 'min-max'])
+        ({'group': 1.5}, {'group': 1.5}),
+        ({'option': 2.5}, {'option': 2.5}),
+        ({'group': 0.05, 'option': 5}, {'group': 0.05, 'option': 5}),
+        ({'group': 1, 'option': 1}, {'group': 1}),
+    ], ids=['int', 'group-only', 'option-only', 'min-max', 'option-default-omitted'])
     def test_width_dict(self, width, expected):
         lines = '\n'.join(f'  {key}: {value}' for key, value in width.items())
         arg = parse_arg(f"""\
@@ -218,7 +222,7 @@ width:
 """)
         assert arg.width == expected
 
-    @pytest.mark.parametrize('width', [0, 1, 0.5, 1.5, 2.0, 5])
+    @pytest.mark.parametrize('width', [0.05, 0.5, 1.0, 1.5, 2.0, 5])
     def test_width_scalar(self, width):
         arg = parse_arg(f"""\
 dt: secondary-select
@@ -229,13 +233,29 @@ width: {width}
 """)
         assert arg.width == width
 
+    def test_default_width_scalar_is_not_stored(self):
+        """A scalar of the default option column width leaves width unset."""
+        arg = parse_arg("""\
+dt: secondary-select
+value: 1-1
+option_dict:
+  chapter1: [1-1, 1-2]
+width: 1
+""")
+        assert arg.width is UNSET
+        assert 'width' not in arg.to_dict()
+
     @pytest.mark.parametrize('width, message', [
-        ('-1', '"width" is invalid, Expected `int` >= 0'),
+        ('-1', '"width" is invalid, Expected `int` >= 1'),
+        ('0', '"width" is invalid, Expected `int` >= 1'),
+        ('-0.5', '"width" is invalid, Expected `float` >= 0.05'),
+        ('0.0', '"width" is invalid, Expected `float` >= 0.05'),
+        ('0.04', '"width" is invalid, Expected `float` >= 0.05'),
         ('6', '"width" is invalid, Expected `int` <= 5'),
         ('"wide"', '"width" is invalid, Expected `int | float | object`, got `str`'),
         ('true', '"width" is invalid, Expected `int | float | object`, got `bool`'),
         ('[1, 2]', '"width" is invalid, Expected `int | float | object`, got `array`'),
-    ], ids=['int-low', 'int-high', 'str', 'bool', 'list'])
+    ], ids=['int-low', 'int-zero', 'float-low', 'float-zero', 'float-below-min', 'int-high', 'str', 'bool', 'list'])
     def test_invalid_width_is_reported_through_the_pipeline(self, width, message):
         with pytest.raises(DefinitionError) as e:
             parse_arg(f"""\

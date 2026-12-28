@@ -3,6 +3,7 @@
   import {
     type CardData,
     type I18nTextData,
+    cardIsFullyAdvanced,
     i18nTextToLines,
     i18nTextToOneLine,
   } from "$lib/components/arg/utils.svelte";
@@ -47,10 +48,14 @@
   // --- Data Types ---
   // The i18n text of a nav or a card may have multiple lines, the row of the
   // navigation shows the lines one under the other
-  type ConfigNavCard = { i18n: I18nTextData; scheduler?: boolean };
-  type CardItem = { key: string; name: I18nTextData; scheduler: boolean | undefined };
+  type ConfigNavCard = { i18n: I18nTextData; scheduler?: boolean; advanced?: boolean };
+  type CardItem = {
+    key: string;
+    name: I18nTextData;
+    scheduler: boolean | undefined;
+    advanced: boolean;
+  };
   type NavItem = { key: string; name: I18nTextData; cards: CardItem[] };
-
   /**
    * Scheduler state of a card, drawn as a dot on its NavButton:
    * true when the task is enabled, false when disabled, undefined when the
@@ -91,11 +96,19 @@
         name: navLines.length ? navLines : navKey,
         cards: Object.entries(navEntry)
           .filter(([cardKey]) => cardKey !== "_info")
-          .map(([cardKey, card]) => ({
-            key: cardKey,
-            name: card.i18n,
-            scheduler: getSchedulerState(card.scheduler === true, argData?.[cardKey]),
-          })),
+          .map(([cardKey, card]) => {
+            const argCard = argData?.[cardKey];
+            return {
+              key: cardKey,
+              name: card.i18n,
+              scheduler: getSchedulerState(card.scheduler === true, argCard),
+              // A card whose settings are all advanced is weakened in the
+              // sidebar. The generated index gives the static state; for the
+              // displayed nav the live arg data overrides it, so a changed
+              // level 1 row brings the card back.
+              advanced: argCard ? cardIsFullyAdvanced(argCard) : card.advanced === true,
+            };
+          }),
       };
     });
   });
@@ -192,17 +205,15 @@
 <nav class={cn("w-full", className)} aria-label="Configuration Navigation">
   <div class="flex flex-col">
     <!-- 
-      Overview and Device are the entries of the nav at its root: rows of the
-      sidebar accordion family that open a page instead of a group, so they
-      carry the metrics of the group triggers below and the active indicator.
-      The metrics (sidebar-accordion/row.ts) own the whole box of a row, so the
-      entries here and the group triggers below line up by construction.
+      Overview is the entry of the nav at its root: a row of the sidebar
+      accordion family that opens a page instead of a group, so it carries
+      the metrics of the group triggers below and the active indicator.
+      The metrics (sidebar-accordion/row.ts) own the whole box of a row, so
+      the entry here and the group triggers below line up by construction.
+      The device page keeps its route but has no entry in the sidebar.
     -->
     <SidebarRow active={ui.isOverview} onclick={onOverviewClick}>
-      <SafeBold active={ui.isOverview} text="Overview" normalClass="font-medium" />
-    </SidebarRow>
-    <SidebarRow active={ui.isDevice} onclick={onDeviceClick}>
-      <SafeBold active={ui.isDevice} text="Device" normalClass="font-medium" />
+      <SafeBold active={ui.isOverview} text={t.Overview.OverviewTitle()} normalClass="font-medium" />
     </SidebarRow>
   </div>
 
@@ -226,11 +237,12 @@
             <SidebarAccordionContent class="border-y bg-accent">
               <div class="flex flex-col">
                 {#each nav.cards as card (card.key)}
-                  {@const active = card.key === ui.card_indicate && nav.key === ui.nav_name}
+                  {const active = $derived(card.key === ui.card_indicate && nav.key === ui.nav_name)}
                   <NavButton
                     name={card.name}
                     {active}
                     scheduler={card.scheduler}
+                    advanced={card.advanced}
                     onclick={() => handleCardClick(nav.key, card.key)}
                     ondblclick={() => ui.triggerFlash(card.key)}
                   />

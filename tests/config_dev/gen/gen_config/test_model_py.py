@@ -24,7 +24,7 @@ from alasio.config_dev.parse import parse_groups
 from alasio.config_dev.parse.base import DefinitionError
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
-from tests.config_dev.gen.helpers import GitAddSpy, make_alasio_generator, make_cross, make_generator
+from tests.config_dev.gen.helpers import GitAddSpy, fake_root, make_alasio_generator, make_cross, make_generator
 
 HEADER_MOD = """\
 import typing as t
@@ -714,7 +714,7 @@ NC:
 
 
 class TestLiteralVariable:
-    @pytest.mark.parametrize('dt', ['select', 'radio'])
+    @pytest.mark.parametrize('dt', ['select', 'select-compact', 'radio'])
     def test_literal_dt(self, fs, dt):
         """A select-like arg has one module level literal variable."""
         gen = make_generator(fs, yaml=f"""\
@@ -763,7 +763,12 @@ Group:
         chapter2: [2-1, 2-2]
 """)
         assert definitions(model_code(gen)) == """\
-LITERAL_Group_Table = t.Literal['1-1', '1-2', '2-1', '2-2']
+LITERAL_Group_Table = t.Literal[
+    # chapter1
+    '1-1', '1-2',
+    # chapter2
+    '2-1', '2-2',
+]
 
 
 class Group(a.GroupBase):
@@ -782,11 +787,71 @@ Group:
         chapter1: [1-1, 1-2]
 """)
         assert definitions(model_code(gen)) == """\
-LITERAL_Group_Table = t.Literal['1-1', '1-2']
+LITERAL_Group_Table = t.Literal[
+    # chapter1
+    '1-1', '1-2',
+]
 
 
 class Group(a.GroupBase):
     Table: LITERAL_Group_Table = '1-1'
+"""
+
+    def test_secondary_select_compact_literal(self, fs):
+        """A secondary-select-compact generates the same literal as secondary-select."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Table:
+      dt: secondary-select-compact
+      value: 20261221_d3
+      option_dict:
+        '20261221': [20261221_d1, 20261221_d3]
+        '20250520': [20250520_d1, 20250520_d3]
+""")
+        assert definitions(model_code(gen)) == """\
+LITERAL_Group_Table = t.Literal[
+    # 20261221
+    '20261221_d1', '20261221_d3',
+    # 20250520
+    '20250520_d1', '20250520_d3',
+]
+
+
+class Group(a.GroupBase):
+    Table: LITERAL_Group_Table = '20261221_d3'
+"""
+
+    def test_group_names_keep_literals_apart(self, fs):
+        """Same items with different group names are different source text."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    First:
+      dt: secondary-select
+      value: 1-1
+      option_dict:
+        chapter1: [1-1, 1-2]
+    Second:
+      dt: secondary-select
+      value: 1-1
+      option_dict:
+        chapter2: [1-1, 1-2]
+""")
+        assert definitions(model_code(gen)) == """\
+LITERAL_Group_First = t.Literal[
+    # chapter1
+    '1-1', '1-2',
+]
+LITERAL_Group_Second = t.Literal[
+    # chapter2
+    '1-1', '1-2',
+]
+
+
+class Group(a.GroupBase):
+    First: LITERAL_Group_First = '1-1'
+    Second: LITERAL_Group_Second = '1-1'
 """
 
     def test_reuse_in_same_group(self, fs):
@@ -987,13 +1052,42 @@ Group:
 """)
         assert definitions(model_code(gen)) == """\
 LITERAL_Group_Table = t.Literal[
+    # chapter1
     'chapter1-1', 'chapter1-2', 'chapter1-3', 'chapter1-4',
+    # chapter2
     'chapter2-1', 'chapter2-2', 'chapter2-3', 'chapter2-4',
 ]
 
 
 class Group(a.GroupBase):
     Table: LITERAL_Group_Table = 'chapter1-1'
+"""
+
+    def test_option_dict_group_wraps_under_comment(self, fs):
+        """The group comment stays on its own row while a long group wraps."""
+        item_e = 'E' * 25
+        gen = make_generator(fs, yaml=f"""\
+Group:
+  args:
+    Table:
+      dt: secondary-select
+      value: {ITEM_A}
+      option_dict:
+        chapter1: [{ITEM_A}, {ITEM_B}, {ITEM_C}, {ITEM_D}, {item_e}]
+        chapter2: [2-1]
+""")
+        assert definitions(model_code(gen)) == f"""\
+LITERAL_Group_Table = t.Literal[
+    # chapter1
+    {ITEM_A!r}, {ITEM_B!r}, {ITEM_C!r}, {ITEM_D!r},
+    {item_e!r},
+    # chapter2
+    '2-1',
+]
+
+
+class Group(a.GroupBase):
+    Table: LITERAL_Group_Table = {ITEM_A!r}
 """
 
     @pytest.mark.parametrize('overflow, expanded', [(0, False), (1, True)], ids=['fits', 'overflow'])
@@ -1211,6 +1305,52 @@ LITERAL_Group_Order = t.Literal['PlateT4-gun', 'PlateT4-general', 'Chip', 'BookT
 
 class Group(a.GroupBase):
     Order: t.Tuple[LITERAL_Group_Order, ...] = ('PlateT4-gun', 'Chip')
+"""
+
+    def test_filter_order_select_group_annotation(self, fs):
+        """A filter-order-select-group expands the pairs, the display group names
+        stay out of the literal and the flat option list is derived."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-select-group
+      value: PlateT4-gun > Chip
+      option_group:
+        Equipment: [PlateT4, Chip]
+        Books: [BookT3]
+      option_dict:
+        PlateT4: [gun, general]
+        BookT3: [red]
+""")
+        assert definitions(model_code(gen)) == """\
+LITERAL_Group_Order = t.Literal['PlateT4-gun', 'PlateT4-general', 'Chip', 'BookT3-red']
+
+
+class Group(a.GroupBase):
+    Order: t.Tuple[LITERAL_Group_Order, ...] = ('PlateT4-gun', 'Chip')
+"""
+
+    def test_filter_order_group_annotation(self, fs):
+        """A filter-order-group takes its options from option_group, the literal
+        holds the options themselves and their commands."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-group
+      value: RedT4 > first
+      option_group:
+        BookT4: [RedT4, BlueT4]
+        Other: [Major]
+      option_command: [first]
+""")
+        assert definitions(model_code(gen)) == """\
+LITERAL_Group_Order = t.Literal['RedT4', 'BlueT4', 'Major', 'first']
+
+
+class Group(a.GroupBase):
+    Order: t.Tuple[LITERAL_Group_Order, ...] = ('RedT4', 'first')
 """
 
     def test_filter_order_expand(self, fs):
@@ -1610,11 +1750,18 @@ class Group(a.GroupBase):
 
     def test_unchanged_model_file_is_not_written(self, fs):
         """The second generation of the same yaml writes nothing."""
-        make_generator(fs, yaml="""\
+        with logger.mock_capture_writer() as capture:
+            make_generator(fs, yaml="""\
 Group:
   args:
     X: 1
 """).generate()
+        root = fake_root(fs)
+        assert capture.concat() == f"""\
+INFO | Write file {root}module/config/testnav/testnav.tasks.yaml
+INFO | Write file {root}module/config/testnav/testnav_model.py
+INFO | Write file {root}module/config/testnav/testnav_i18n.json
+"""
         gitadd = GitAddSpy()
         gen = make_generator(fs, yaml=None)
         with logger.mock_capture_writer() as capture:
@@ -1625,7 +1772,12 @@ Group:
     def test_missing_model_file_without_groups(self, fs):
         """No model file is created when there is no class to generate."""
         gen = make_generator(fs, yaml="Info:\n")
-        gen.generate()
+        with logger.mock_capture_writer() as capture:
+            gen.generate()
+        assert capture.concat() == f"""\
+INFO | Write file {gen.tasks_file}
+INFO | Write file {gen.i18n_file}
+"""
         assert not gen.model_file.exists()
 
     def test_stale_model_file_is_removed(self, fs):

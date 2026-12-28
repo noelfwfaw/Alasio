@@ -21,7 +21,6 @@ from alasio.deploy_dev.pack_server.model import LookbackConfig, PackRepoModel
 from alasio.git.mock.mock_repo import MockGitRepo
 from alasio.logger import logger
 
-
 pytestmark = [
     pytest.mark.parallel,
 ]
@@ -387,6 +386,42 @@ class TestLookbackWheelEntry:
         with pytest.raises(ValueError, match='is a symlink'):
             _ = wheel.repo_entry
 
+    def test_dep_file_symlink(self):
+        """A dependency file that is a symlink is refused, its blob is a path."""
+        repo = _make_chain([100])
+        _register_entry(repo, 'c0')
+        _register(repo, 'c0', 'requirements.txt', 'httpx==0.28.1\n')
+        real = repo.get_file
+
+        def get_file(commit, path):
+            if path == 'requirements.txt':
+                return SimpleNamespace(sha1='x', mode=b'120000')
+            return real(commit, path)
+
+        repo.get_file = get_file
+        wheel = LookbackWheel(repo, _make_config())
+        with pytest.raises(ValueError, match='requirements.txt at commit c0 is a symlink'):
+            _ = wheel.latest_deps
+
+    def test_dep_file_symlink_in_old_commit(self):
+        """A symlink dependency file of an old commit fails the sample too."""
+        repo = _make_chain([100, 200])
+        _register_entry(repo, 'c0')
+        _register_entry(repo, 'c1')
+        _register(repo, 'c0', 'requirements.txt', 'httpx==0.27.8\n')
+        _register(repo, 'c1', 'requirements.txt', 'httpx==0.28.1\n')
+        real = repo.get_file
+
+        def get_file(commit, path):
+            if commit == 'c0' and path == 'requirements.txt':
+                return SimpleNamespace(sha1='x', mode=b'120000')
+            return real(commit, path)
+
+        repo.get_file = get_file
+        wheel = LookbackWheel(repo, _make_config())
+        with pytest.raises(ValueError, match='requirements.txt at commit c0 is a symlink'):
+            _ = wheel.latest_deps
+
     def test_missing_declared_file_warns(self):
         """The file the latest entry names but the latest commit does not hold is warned."""
         repo = _make_chain([100])
@@ -478,9 +513,13 @@ class TestLookbackWheelWindow:
         repo = _make_chain([100, 200, 300])
         _register_entry(repo, 'c0')
         _register(repo, 'c0', 'requirements.txt', 'httpx==0.27.8\n')
-        wheel = LookbackWheel(repo, _make_config(max_commit_count=1, additional=['c0']))
-        assert wheel.latest_deps == {}
-        assert wheel.lookback_deps == {('httpx', '0.27.8'): pin('httpx', '0.27.8')}
+        with logger.mock_capture_writer() as capture:
+            wheel = LookbackWheel(repo, _make_config(max_commit_count=1, additional=['c0']))
+            assert wheel.latest_deps == {}
+            assert wheel.lookback_deps == {('httpx', '0.27.8'): pin('httpx', '0.27.8')}
+        assert capture.concat() == """\
+WARNING | LookbackWheel: no such dependency file "requirements.txt" at the latest commit c2, declared by module/config/_index/mod_entry.yaml; repo=
+"""
 
     def test_no_lookback_commit(self):
         """A repo of a single commit samples the latest commit only."""

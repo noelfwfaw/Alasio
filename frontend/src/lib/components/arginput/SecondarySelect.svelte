@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
   import Check from "@lucide/svelte/icons/check";
-  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import {
     type ArgData,
@@ -10,18 +9,19 @@
     i18nTextToOneLine,
     useArgValue,
   } from "$lib/components/arg/utils.svelte";
-  import * as Popover from "$lib/components/ui/popover";
   import { ScrollArea } from "$lib/components/ui/scroll-area";
+  import * as Select from "$lib/components/ui/select";
   import { cn } from "$lib/utils";
 
   // Widths are measured in input box widths (1 = one input box). The option
   // column is one input width and the group column gets 0.65 of it as
   // compensation for CJK labels; unset width or a missing column keeps these
-  // defaults.
+  // defaults. 0.05 is the minimum width, 0 is not allowed.
   const DEFAULT_COLUMN_WIDTHS = { group: 0.65, option: 1 };
+  const MIN_COLUMN_WIDTH = 0.05;
 
   function widthNumber(value: unknown, fallback: number): number {
-    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+    return typeof value === "number" && Number.isFinite(value) && value >= MIN_COLUMN_WIDTH ? value : fallback;
   }
 
   // A single number sets the option column, the group column keeps its default.
@@ -192,6 +192,21 @@
     focusColumn = "option";
   });
 
+  // bits-ui's trigger focuses itself on pointerdown/click (it handles label
+  // clicks for Safari). The browser's default mousedown action does the same,
+  // and it runs after our open effect; whenever that happens while the popup is
+  // open, put focus back on the options list so arrow keys work immediately.
+  function keepFocusInListbox() {
+    if (open) listboxEl?.focus();
+  }
+
+  // Focus the options column when the popup opens so the keyboard handlers on
+  // the content receive the keys (Select.Content does not move focus itself).
+  $effect(() => {
+    if (!open || !listboxEl) return;
+    listboxEl.focus();
+  });
+
   // Keep the highlighted option visible while changing group or moving with
   // the keyboard. `block: "nearest"` only scrolls the options column, never
   // the page behind the popup.
@@ -212,10 +227,15 @@
 </script>
 
 <div class={cn("w-full", className)}>
-  <Popover.Root bind:open {onOpenChangeComplete}>
-    <Popover.Trigger
+  <Select.Root
+    bind:open
+    type="single"
+    value={arg.value === undefined || arg.value === null ? "" : String(arg.value)}
+    {onOpenChangeComplete}
+  >
+    <Select.Trigger
       class={cn(
-        "group relative flex h-7! w-full items-center gap-1 rounded-md border-0 bg-card p-1 pl-2 shadow-none",
+        "group relative flex h-7! w-full items-center gap-1 rounded-md border-0 bg-card p-1 pl-2 shadow-none dark:bg-card",
         "focus:shadow-none",
         "focus:z-10 focus:ring-2 focus:ring-ring focus:ring-offset-5 focus:ring-offset-background",
         // Focus moves into the popup, so the trigger cannot show a real :focus
@@ -225,11 +245,11 @@
         "transition-shadow duration-200",
       )}
       bind:ref={triggerEl}
+      onfocus={keepFocusInListbox}
     >
       <span class="flex-1 truncate text-left">
         {triggerContent}
       </span>
-      <ChevronDown class="pointer-events-none size-4 shrink-0 text-muted-foreground" />
       <!-- Draw bottom border with peer -->
       <div
         class={cn(
@@ -237,9 +257,9 @@
           isDesc ? "border-transparent group-hover:border-primary" : "border-primary",
         )}
       ></div>
-    </Popover.Trigger>
+    </Select.Trigger>
 
-    <Popover.Content
+    <Select.Content
       style={`width: calc(var(--bits-floating-anchor-width) * ${totalWidth});`}
       class={cn(
         // The columns are sized by resolveColumnWidths() relative to the
@@ -259,7 +279,7 @@
         <div class="grid text-sm" style={`grid-template-columns: ${columnWidths.group}fr ${columnWidths.option}fr;`}>
           <ScrollArea
             class="border-r border-border"
-            viewportClasses="max-h-(--bits-floating-available-height) overscroll-contain"
+            viewportClasses="max-h-(--bits-select-content-available-height) overscroll-contain"
           >
             <div
               role="tablist"
@@ -299,7 +319,7 @@
           </ScrollArea>
 
           <div role="tabpanel" id={panelId} aria-labelledby={tabId(activeTabIndex)} class="min-w-0">
-            <ScrollArea viewportClasses="max-h-(--bits-floating-available-height) overscroll-contain">
+            <ScrollArea viewportClasses="max-h-(--bits-select-content-available-height) overscroll-contain">
               <div
                 role="listbox"
                 id={listboxId}
@@ -347,6 +367,6 @@
       {:else}
         <div class="p-2 text-sm text-muted-foreground">No options available</div>
       {/if}
-    </Popover.Content>
-  </Popover.Root>
+    </Select.Content>
+  </Select.Root>
 </div>

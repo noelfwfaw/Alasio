@@ -13,7 +13,7 @@ from alasio.ext.file.jsonfile import NoIndent, json_dumps_custom_indent
 from alasio.ext.path.calc import joinpath
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
-from tests.config_dev.gen.helpers import GitAddSpy, make_alasio_generator, make_generator
+from tests.config_dev.gen.helpers import GitAddSpy, fake_root, make_alasio_generator, make_generator
 
 
 def i18n_text(data):
@@ -291,6 +291,47 @@ Group:
             '1-2': '1-2',
         }
 
+    def test_select_compact_options(self, fs):
+        """A select-compact translates its options like select."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Mode:
+      dt: select-compact
+      value: 20261221_d3
+      option: [20261221_d1, 20261221_d3]
+""", i18n={
+            'Group': {'Mode': {'zh-CN': {'option_i18n': {'20261221_d3': 'D3'}}}},
+        }, languages=('zh-CN',))
+        assert gen.i18n_data['Group']['Mode']['zh-CN']['option_i18n'] == {
+            '20261221_d1': '20261221_d1',
+            '20261221_d3': 'D3',
+        }
+
+    def test_secondary_select_compact_groups_and_options(self, fs):
+        """A secondary-select-compact translates its date groups and options."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Table:
+      dt: secondary-select-compact
+      value: 20261221_d3
+      option_dict:
+        '20261221': [20261221_d1, 20261221_d3]
+        '20250520': [20250520_d3]
+""", i18n={
+            'Group': {'Table': {'zh-CN': {'option_i18n': {
+                '20261221': '2026-12-21 活动', '20261221_d3': 'D3', '20250520_d3': 'D3',
+            }}}},
+        }, languages=('zh-CN',))
+        assert gen.i18n_data['Group']['Table']['zh-CN']['option_i18n'] == {
+            '20261221': '2026-12-21 活动',
+            '20261221_d1': '20261221_d1',
+            '20261221_d3': 'D3',
+            '20250520': '20250520',
+            '20250520_d3': 'D3',
+        }
+
     def test_enable_options(self, fs):
         """enable has the "true" and "false" options."""
         gen = make_generator(fs, yaml="""\
@@ -338,12 +379,109 @@ Group:
                 'PlateT4': 'Plate', 'gun': 'Gun',
             }}}},
         }, languages=('zh-CN',))
-        assert gen.i18n_data['Group']['Order']['zh-CN']['option_i18n'] == {
-            'PlateT4': 'Plate',
-            'Chip': 'Chip',
-            'gun': 'Gun',
-            'general': 'general',
-        }
+        option_i18n = gen.i18n_data['Group']['Order']['zh-CN']['option_i18n']
+        assert list(option_i18n.items()) == [
+            ('PlateT4', 'Plate'),
+            ('Chip', 'Chip'),
+            ('general', 'general'),
+            ('gun', 'Gun'),
+        ]
+
+    def test_filter_order_select_group_translates_group_names(self, fs):
+        """The groups and items keep the declaration order, the options are sorted."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-select-group
+      value: PlateT4-gun > Chip
+      option_group:
+        Shelf: [PlateT4]
+        Equipment: [Chip]
+      option_dict:
+        PlateT4: [gun, general]
+""", i18n={
+            'Group': {'Order': {'zh-CN': {'option_i18n': {
+                'Shelf': 'Shelf CN', 'Equipment': 'Equip', 'PlateT4': 'Plate', 'gun': 'Gun',
+            }}}},
+        }, languages=('zh-CN',))
+        option_i18n = gen.i18n_data['Group']['Order']['zh-CN']['option_i18n']
+        assert list(option_i18n.items()) == [
+            ('Shelf', 'Shelf CN'),
+            ('Equipment', 'Equip'),
+            ('PlateT4', 'Plate'),
+            ('Chip', 'Chip'),
+            ('general', 'general'),
+            ('gun', 'Gun'),
+        ]
+
+    def test_filter_order_options_are_sorted_in_their_role(self, fs):
+        """The items keep the declaration order, the options are sorted."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-select
+      value: A-y > B-x
+      option: [B, A]
+      option_dict:
+        A: [y]
+        B: [x]
+""", languages=('zh-CN',))
+        option_i18n = gen.i18n_data['Group']['Order']['zh-CN']['option_i18n']
+        assert list(option_i18n.items()) == [
+            ('B', 'B'),
+            ('A', 'A'),
+            ('x', 'x'),
+            ('y', 'y'),
+        ]
+
+    def test_filter_order_pair_ends_with_commands(self, fs):
+        """A filter-order-pair lists the items, their options, then the commands."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-pair
+      value: A-x > B-y > shortest
+      option: [A, B]
+      option_dict:
+        A: [x]
+        B: [y]
+      option_command: [shortest]
+""", languages=('zh-CN',))
+        option_i18n = gen.i18n_data['Group']['Order']['zh-CN']['option_i18n']
+        assert list(option_i18n.items()) == [
+            ('A', 'A'),
+            ('B', 'B'),
+            ('x', 'x'),
+            ('y', 'y'),
+            ('shortest', 'shortest'),
+        ]
+
+    def test_filter_order_group_translates_group_names(self, fs):
+        """A filter-order-group lists the groups, the items, then the commands."""
+        gen = make_generator(fs, yaml="""\
+Group:
+  args:
+    Order:
+      dt: filter-order-group
+      value: RedT4 > first
+      option_group:
+        BookT4: [SameT4, RedT4]
+      option_command: [first]
+""", i18n={
+            'Group': {'Order': {'zh-CN': {'option_i18n': {
+                'BookT4': 'Book T4', 'RedT4': 'Red book',
+            }}}},
+        }, languages=('zh-CN',))
+        option_i18n = gen.i18n_data['Group']['Order']['zh-CN']['option_i18n']
+        assert list(option_i18n.items()) == [
+            ('BookT4', 'Book T4'),
+            ('SameT4', 'SameT4'),
+            ('RedT4', 'Red book'),
+            ('first', 'first'),
+        ]
 
     def test_help_breaks_the_inline_layout(self, fs):
         """An arg with help is written one line per field."""
@@ -597,7 +735,18 @@ Group:
 
     def test_unchanged_i18n_file_is_not_written(self, fs):
         """The second generation of the same yaml writes nothing."""
-        make_generator(fs, yaml="Group:\n  args:\n    Mode: normal\n").generate()
+        with logger.mock_capture_writer() as capture:
+            make_generator(fs, yaml="""\
+Group:
+  args:
+    Mode: normal
+""").generate()
+        root = fake_root(fs)
+        assert capture.concat() == f"""\
+INFO | Write file {root}module/config/testnav/testnav.tasks.yaml
+INFO | Write file {root}module/config/testnav/testnav_model.py
+INFO | Write file {root}module/config/testnav/testnav_i18n.json
+"""
         gitadd = GitAddSpy()
         gen = make_generator(fs, yaml=None)
         with logger.mock_capture_writer() as capture:
@@ -608,7 +757,12 @@ Group:
     def test_no_i18n_file_without_groups(self, fs):
         """No i18n file is created when there is nothing to translate."""
         gen = make_generator(fs, yaml="")
-        gen.generate()
+        with logger.mock_capture_writer() as capture:
+            gen.generate()
+        root = fake_root(fs)
+        assert capture.concat() == f"""\
+INFO | Write file {root}module/config/testnav/testnav.tasks.yaml
+"""
         assert not gen.i18n_file.exists()
 
     def test_stale_i18n_file_is_removed(self, fs):
@@ -638,7 +792,13 @@ Variant:
             'Removed': {'_info': {'zh-CN': {'name': 'x'}}},
             'Base': {'_info': {'zh-CN': {'name': 'base'}}},
         })
-        gen.generate()
+        with logger.mock_capture_writer() as capture:
+            gen.generate()
+        assert capture.concat() == f"""\
+INFO | Write file {gen.tasks_file}
+INFO | Write file {gen.model_file}
+INFO | Write file {gen.i18n_file}
+"""
         # the nav still has a model, and only the groups of it are translated
         assert gen.model_file.exists()
         assert gen.i18n_file.atomic_read_text() == """\

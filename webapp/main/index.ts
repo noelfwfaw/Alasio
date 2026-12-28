@@ -1,9 +1,11 @@
 import * as path from "path";
-import { app, ipcMain } from "electron";
-import { IPC_BACKEND_LOG_SUBSCRIBE, IPC_BACKEND_START } from "../shared/ipc";
+import { app, dialog, ipcMain } from "electron";
+import { IPC_BACKEND_LOG_SUBSCRIBE, IPC_BACKEND_START, IPC_CONFIG_RELOAD } from "../shared/ipc";
 import { appState } from "./app-state";
 import { registerTokenInjection, setBackendStatusCallback, startBackend, subscribeBackendLogs } from "./backend";
 import { loadConfig } from "./config";
+import { reloadConfigFromError } from "./config-reload";
+import { devShmErrorMessage, shouldReportDevShmCrash } from "./dev-shm";
 import { setupEmbeddedRouteIPC } from "./embedded-route";
 import { getMainWindow } from "./main-window";
 import { registerAppProtocol } from "./protocol";
@@ -11,11 +13,58 @@ import { initSharedState, setBackendStatus, setRoute, setupSharedStateIPC } from
 import { createTray } from "./tray";
 import { createWindow, ensureWindow, setupQuitGuard, setupWindowIPC } from "./window";
 
+/**
+ * Start the backend with the loaded config and enter the app page on success.
+ *
+ * Failures stay on the current page (loading/setup): startBackend publishes
+ * the failure through shared state so the page shows the retry action.
+ */
+async function startBackendFromConfig(): Promise<void> {
+  try {
+    await startBackend(appState.pythonExecutable, appState.rootPath, appState.backendHost, appState.backendPort);
+    setRoute("app");
+  } catch (err) {
+    // The failure was already published to the renderer through shared
+    // state (setBackendStatus in startBackend), so the current page
+    // (loading/setup) stays put and shows the failure hint with a retry
+    // action instead of navigating to the error route.
+    console.error("Failed to start backend:", err);
+  }
+}
+
 // Disable GPU and configure Electron
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("no-sandbox");
 app.commandLine.appendSwitch("disable-http-cache");
 app.commandLine.appendSwitch("no-proxy-server");
+
+let devShmCrashReported = false;
+
+/**
+ * Report a /dev/shm failure after a Chromium process crashed.
+ *
+ * The directory is only checked here, on the crash path: a normal startup
+ * does no probe. A renderer that aborts while creating shared memory leaves
+ * the window hidden forever, so report the cause on stderr and in an error
+ * dialog instead of failing silently.
+ *
+ * Args:
+ *     reason (str): Crash reason of the process-gone event
+ */
+function reportDevShmCrash(reason: string): void {
+  if (devShmCrashReported) return;
+  const devShmReason = shouldReportDevShmCrash(
+    reason,
+    process.platform,
+    app.commandLine.hasSwitch("disable-dev-shm-usage"),
+  );
+  if (!devShmReason) return;
+  devShmCrashReported = true;
+  const message = devShmErrorMessage(devShmReason);
+  console.error(message);
+  dialog.showErrorBox("Alasio", message);
+  app.exit(1);
+}
 
 // Wire backend startup status into shared state so the loading/setup
 // pages can show the running/failure states. Injected here (instead of
@@ -61,6 +110,15 @@ if (!gotTheLock) {
     }
   });
 
+  // A renderer or GPU process that aborts while creating shared memory is the
+  // visible symptom of an unusable /dev/shm on Linux.
+  app.on("web-contents-created", (_event, contents) => {
+    contents.on("render-process-gone", (_event, details) => reportDevShmCrash(details.reason));
+  });
+  app.on("child-process-gone", (_event, details) => {
+    if (details.type === "GPU") reportDevShmCrash(details.reason);
+  });
+
   app.whenReady().then(async () => {
     // The config was already loaded at module level (before app ready)
     // so the dpi scaling could be applied as a Chromium command-line
@@ -79,30 +137,12 @@ if (!gotTheLock) {
     // synchronously while its first page renders.
     setupEmbeddedRouteIPC();
 
-    // Handle config errors
-    if (appState.configError) {
-      initSharedState({
-        backendPort: 22267,
-        route: "error",
-        isFirstTimeSetup: false,
-      });
-
-      // IPC first, for the same reason as the normal startup below.
-      setupSharedStateIPC();
-      setupWindowIPC();
-
-      createWindow();
-
-      setRoute("error", appState.configError.type, appState.configError.currentPath);
-
-      createTray(appState.displayLang);
-      return;
-    }
-
-    // Initialize shared state
+    // Pick the initial route: the error page for a broken config, otherwise
+    // the normal startup route.
+    const configError = appState.configError;
     initSharedState({
       backendPort: appState.backendPort,
-      route: appState.isFirstTimeSetup ? "setup" : "loading",
+      route: configError ? "error" : appState.isFirstTimeSetup ? "setup" : "loading",
       isFirstTimeSetup: appState.isFirstTimeSetup,
     });
 
@@ -115,45 +155,55 @@ if (!gotTheLock) {
     setupSharedStateIPC();
     setupWindowIPC();
 
+    // Backend log subscription: the invoke reply replays the buffered
+    // startup log (chronological snapshot); lines recorded after the
+    // subscription are pushed through IPC_BACKEND_LOG by backend.ts.
+    // Registered unconditionally: the error page can reload a broken config
+    // and land on loading/setup, where this channel is used. ipcMain.handle
+    // throws on duplicate registration, so it is installed exactly once here.
+    ipcMain.handle(IPC_BACKEND_LOG_SUBSCRIBE, () => subscribeBackendLogs());
+
+    // Start or retry the backend. Registered unconditionally for the same
+    // reason: the setup and loading pages use it after a config reload too.
+    ipcMain.handle(IPC_BACKEND_START, startBackendFromConfig);
+
+    // Error page retry: reload deploy.yaml and leave the error route when the
+    // config is fixed. Only handled in the config error state. The in-flight
+    // flag keeps a double click from reloading twice before the first run
+    // returns.
+    let configReloading = false;
+    ipcMain.handle(IPC_CONFIG_RELOAD, () => {
+      if (configReloading) return false;
+      configReloading = true;
+      try {
+        return reloadConfigFromError(() => {
+          // Not awaited: the reply reaches the error page at once and the
+          // loading page takes over while the backend starts.
+          void startBackendFromConfig();
+        });
+      } finally {
+        configReloading = false;
+      }
+    });
+
     // Create window
     createWindow();
 
-    // Startup log subscription: the invoke reply replays the buffered
-    // startup log (chronological snapshot); lines recorded after the
-    // subscription are pushed through IPC_BACKEND_LOG by backend.ts.
-    ipcMain.handle(IPC_BACKEND_LOG_SUBSCRIBE, () => subscribeBackendLogs());
-
-    // Start the backend on first-time setup: the setup page has already
-    // saved the language/theme into the AppState (via setLanguage/
-    // setTheme IPC), and the backend persists them into deploy.yaml once
-    // it is ready (broadcastPrefs).
-    ipcMain.handle(IPC_BACKEND_START, async () => {
-      try {
-        await startBackend(appState.pythonExecutable, appState.rootPath, appState.backendHost, appState.backendPort);
-        setRoute("app");
-      } catch (err) {
-        // The failure was already published to the renderer through shared
-        // state (setBackendStatus in startBackend), so the current page
-        // (loading/setup) stays put and shows the failure hint with a retry
-        // action instead of navigating to the error route.
-        console.error("Failed to start backend:", err);
-      }
-    });
+    if (configError) {
+      setRoute("error", configError.type, configError.currentPath);
+      createTray(appState.displayLang);
+      return;
+    }
 
     // Create tray
     createTray(appState.displayLang);
 
-    // Start backend if not first time setup
+    // First-time setup waits for the setup page's Start button: the page has
+    // already saved the language/theme into the AppState (via setLanguage/
+    // setTheme IPC), and the backend persists them into deploy.yaml once
+    // ready (broadcastPrefs).
     if (!appState.isFirstTimeSetup) {
-      try {
-        await startBackend(appState.pythonExecutable, appState.rootPath, appState.backendHost, appState.backendPort);
-        setRoute("app");
-      } catch (err) {
-        // Stay on the loading page: the failure is published through shared
-        // state (setBackendStatus in startBackend), and the loading page
-        // shows the failure hint with a retry button.
-        console.error("Failed to start backend:", err);
-      }
+      await startBackendFromConfig();
     }
   });
 

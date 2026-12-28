@@ -148,6 +148,51 @@ Task:
   }
 }"""
 
+    def test_secondary_select_width_partial_payload(self, fs):
+        """Only the configured column is written, the default one is omitted."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Server:
+      dt: secondary-select
+      value: cn-1
+      option_dict:
+        cn: [cn-0, cn-1]
+      width:
+        group: 1
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Server": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Server",
+        "dt": "secondary-select",
+        "value": "cn-1",
+        "option_dict": {
+          "cn": ["cn-0", "cn-1"]
+        },
+        "width": {
+          "group": 1
+        }
+      }
+    }
+  }
+}"""
+
     def test_input_line_gets_the_vert_layout(self, fs):
         """dt=input-line takes the whole width, the payload carries its vert layout."""
         gen = make_cross(fs, {
@@ -184,8 +229,8 @@ Task:
   }
 }"""
 
-    def test_secondary_select_default_width_payload(self, fs):
-        """An unset width defaults to group 0.65 and option 1."""
+    def test_secondary_select_default_width_is_not_in_payload(self, fs):
+        """An unset width is not written, the frontend applies the default columns."""
         gen = make_cross(fs, {
             'main': """\
 Group:
@@ -218,10 +263,90 @@ Task:
         "value": "cn-1",
         "option_dict": {
           "cn": ["cn-0", "cn-1"]
+        }
+      }
+    }
+  }
+}"""
+
+    def test_select_compact_payload(self, fs):
+        """A select-compact keeps its dt and its options in the payload."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Stage:
+      dt: select-compact
+      value: 20261221_d3
+      option: [20261221_d1, 20261221_d3]
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Stage": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Stage",
+        "dt": "select-compact",
+        "value": "20261221_d3",
+        "option": ["20261221_d1", "20261221_d3"]
+      }
+    }
+  }
+}"""
+
+    def test_secondary_select_compact_payload(self, fs):
+        """A secondary-select-compact keeps its dt, option_dict and width."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Name:
+      dt: secondary-select-compact
+      value: 20261221_d3
+      option_dict:
+        '20261221': [20261221_d1, 20261221_d3]
+        '20250520': [20250520_d3]
+      width:
+        group: 1
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Name": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Name",
+        "dt": "secondary-select-compact",
+        "value": "20261221_d3",
+        "option_dict": {
+          "20261221": ["20261221_d1", "20261221_d3"],
+          "20250520": ["20250520_d3"]
         },
         "width": {
-          "group": 0.65,
-          "option": 1
+          "group": 1
         }
       }
     }
@@ -304,6 +429,103 @@ Task:
           "PlateT4": ["gun", "general"],
           "BookT3": ["red"]
         },
+        "layout": "vert"
+      }
+    }
+  }
+}"""
+
+    def test_filter_order_select_group_payload(self, fs):
+        """The display groups are part of the payload, the option list stays flat."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Order:
+      dt: filter-order-select-group
+      value: PlateT4-gun > Chip
+      option_group:
+        Equipment: [PlateT4, Chip]
+        Books: [BookT3]
+      option_dict:
+        PlateT4: [gun, general]
+        BookT3: [red]
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Order": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Order",
+        "dt": "filter-order-select-group",
+        "value": ["PlateT4-gun", "Chip"],
+        "option": ["PlateT4", "Chip", "BookT3"],
+        "option_dict": {
+          "PlateT4": ["gun", "general"],
+          "BookT3": ["red"]
+        },
+        "option_group": {
+          "Equipment": ["PlateT4", "Chip"],
+          "Books": ["BookT3"]
+        },
+        "layout": "vert"
+      }
+    }
+  }
+}"""
+
+    def test_filter_order_group_payload(self, fs):
+        """A filter-order-group sends its display groups and the derived options."""
+        gen = make_cross(fs, {
+            'main': """\
+Group:
+  args:
+    Order:
+      dt: filter-order-group
+      value: RedT4 > first
+      option_group:
+        BookT4: [SameT4, RedT4]
+      option_command: [first]
+""",
+        }, {
+            'main': """\
+Task:
+  groups:
+    Group:
+  displays:
+    - [{info: Group}, Group]
+""",
+        })
+        assert nav_config_json(gen, 'main') == """\
+{
+  "card-Task-Group": {
+    "_info": {"group": "Group", "arg": "_info", "card": "card-Task-Group"},
+    "Group": {
+      "Order": {
+        "task": "Task",
+        "group": "Group",
+        "arg": "Order",
+        "dt": "filter-order-group",
+        "value": ["RedT4", "first"],
+        "option": ["SameT4", "RedT4"],
+        "option_group": {
+          "BookT4": ["SameT4", "RedT4"]
+        },
+        "option_command": [
+          "first"
+        ],
         "layout": "vert"
       }
     }
@@ -654,7 +876,11 @@ INFO | Write file {gems.config_file}
     def test_second_run_writes_nothing(self, fs):
         """The same data does not rewrite the files."""
         gen = make_cross(fs, {'main': MAIN_ARGS}, {'main': MAIN_TASKS})
-        gen.generate_config_json()
+        with logger.mock_capture_writer() as capture:
+            gen.generate_config_json()
+        assert capture.concat() == (
+            f'INFO | Write file {gen.dict_nav_config["main"].config_file}\n'
+        )
         gitadd = GitAddSpy()
         with logger.mock_capture_writer() as capture:
             gen.generate_config_json(gitadd=gitadd)
@@ -689,7 +915,11 @@ class TestConfigJsonFile:
     def test_file_content(self, fs):
         """The file on disk is the pretty printed card data."""
         gen = make_cross(fs, {'main': MAIN_ARGS}, {'main': MAIN_TASKS})
-        gen.generate_config_json()
+        with logger.mock_capture_writer() as capture:
+            gen.generate_config_json()
+        assert capture.concat() == (
+            f'INFO | Write file {gen.dict_nav_config["main"].config_file}\n'
+        )
         content = gen.dict_nav_config['main'].config_file.atomic_read_text()
         assert content == """\
 {
@@ -720,7 +950,11 @@ class TestConfigJsonFile:
     def test_second_run_is_a_noop(self, fs):
         """The same data does not rewrite the file."""
         gen = make_cross(fs, {'main': MAIN_ARGS}, {'main': MAIN_TASKS})
-        gen.generate_config_json()
+        with logger.mock_capture_writer() as capture:
+            gen.generate_config_json()
+        assert capture.concat() == (
+            f'INFO | Write file {gen.dict_nav_config["main"].config_file}\n'
+        )
         config = gen.dict_nav_config['main']
         gitadd = GitAddSpy()
         with logger.mock_capture_writer() as capture:

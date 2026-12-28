@@ -1,6 +1,7 @@
 <script lang="ts">
   import { useDraggable, useDroppable } from "@dnd-kit-svelte/core";
   import type { Snippet } from "svelte";
+  import { fromAction } from "svelte/attachments";
   import GripVertical from "@lucide/svelte/icons/grip-vertical";
   import Plus from "@lucide/svelte/icons/plus";
   import { type DropIndicatorState, Indicator } from "$lib/components/dnd";
@@ -79,6 +80,17 @@
   // The id is the row, never the value: a stored value may repeat an item, and
   // two rows sharing an id would be dragged and highlighted together. The data
   // carries the index so the drop math can address the row.
+  //
+  // The drag registration keeps the data object it is given, it does not copy
+  // it: a row of the unused column of a filter-order-select changes its item
+  // when its secondary option changes without remounting, so the object has to
+  // outlive the registration and follow the props.
+  // svelte-ignore state_referenced_locally
+  const dragData = $state({ type: "item", item, index });
+  $effect(() => {
+    dragData.item = item;
+    dragData.index = index;
+  });
   // svelte-ignore state_referenced_locally
   const {
     attributes,
@@ -87,7 +99,7 @@
     setNodeRef: setDraggableNode,
   } = useDraggable({
     id: rowId,
-    data: { type: "item", item, index },
+    data: dragData,
   });
   // svelte-ignore state_referenced_locally
   const { isOver, setNodeRef: setDroppableNode } = useDroppable({
@@ -118,8 +130,8 @@
 </script>
 
 <div
-  use:setRowNode
-  use:visibleOnce={() => onVisible?.()}
+  {@attach fromAction<HTMLElement>(setRowNode)}
+  {@attach visibleOnce(() => onVisible?.())}
   data-dragging={isDragging.current}
   data-slot={rowSlot}
   class="drag-placeholder relative rounded-md"

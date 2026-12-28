@@ -14,125 +14,209 @@ import hashlib
 import re
 
 import pytest
-import trio
-import trio.testing
 
 from alasio.base.pretty import pretty_size
-from alasio.deploy_dev.pack_server.model import ConfigError, PackRepoConfig, WebDavRemote
-from alasio.deploy_dev.pack_server.progress import SIZE_COLUMN
+from alasio.deploy_dev.pack_server.model import ConfigError, PackRepoConfig
+from alasio.deploy_dev.pack_server.progress import ACTION_COLUMN, INDEX_COLUMN, NUMBER_COLUMN, SIZE_COLUMN
 from alasio.deploy_dev.pack_server.publish.channel import (
     COMPARE_SAME, COMPARE_UPLOAD, STATUS_DRY_RUN, STATUS_FAILED, STATUS_OK, STATUS_SKIPPED, ChannelUpload, compare
 )
-from alasio.deploy_dev.pack_server.publish.common import (
-    MANIFEST_KEY, MAX_CONCURRENCY, IncompleteStore, PublishError, PublishRunError
-)
-from alasio.deploy_dev.pack_server.publish.local import LocalGeneration, UploadItem
+from alasio.deploy_dev.pack_server.publish.common import MANIFEST_KEY, IncompleteStore, PublishError, PublishRunError
+from alasio.deploy_dev.pack_server.publish.local import LocalGeneration
 from alasio.deploy_dev.pack_server.publish.upload import UploadRun
 from alasio.deploy_dev.store import ObjectInfo, ObjectListing, ObjectNotFound
 from alasio.ext.path import PathStr
-from alasio.ext.path.atomic import atomic_write
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
 from tests.deploy_dev.pack_server.publish.conftest import (
-    BARRIER_KEY, BROKEN_VALUE_CONFIG, CHANNEL, REMOTE, REMOTE_PREFIX, age_objects, make_model, make_remote, make_store,
+    BARRIER_KEY, BROKEN_VALUE_CONFIG, CHANNEL, REMOTE, age_objects, make_model, make_remote, make_store, prewarm,
     write_config, write_text_config
 )
-from tests.deploy_dev.store.pan123webdav.fake_pan123webdav import FakePan123WebDav
+from tests.deploy_dev.pack_server.publish.helpers import PREFIX, data_of, info, item, keys_of, make_upload, requests_of
 
-# every test drives an in-process store over the fake filesystem: no port, no
-# shared directory, nothing outside this process
 pytestmark = [
     pytest.mark.parallel,
 ]
 
-PREFIX = f'{REMOTE_PREFIX}/{CHANNEL}/'
+# the files and sizes of the workspace fixture, in manifest order
+FULL_PACK = 'packrepo/aaaaaaaa/full.pack'
+UPDATE_PACK = 'packrepo/aaaaaaaa/update_00000001.pack'
+WHEEL_PACK = 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl'
+BARRIER_PACK = 'packrepo/latest.pack'
+MANIFEST_PACK = 'manifest.json'
 
 
-def item(relative, data, md5=None):
-    """
-    An upload item of a content that is not on the disk.
+def normalize_upload_log(text):
+    """Normalize progress numbers and ordering for a complete log comparison."""
+    pattern = r'(\b(?:WOULD PUT|WOULD DEL|PUT|SAME|DEL|VARI))\s+\d+/'
+    return sorted(re.sub(pattern, r'\1 #/', line) for line in text.splitlines())
 
-    Returns:
-        UploadItem: The item, its md5 computed from the data
-    """
-    return UploadItem(
-        relative=relative,
-        file=f'/never/{relative}',
-        size=len(data),
-        md5=md5 if md5 is not None else hashlib.md5(data).hexdigest(),
+
+def assert_upload_log(capture, expected):
+    """Assert the complete upload log, allowing concurrent order and numbering."""
+    assert normalize_upload_log(capture.concat()) == normalize_upload_log(expected)
+
+
+async def run_logged(upload, expected, dry_run=False):
+    """Run an upload with its log captured, and assert the complete expected log."""
+    with logger.mock_capture_writer() as capture:
+        result = await upload.run(dry_run=dry_run)
+    assert_upload_log(capture, expected)
+    return result
+
+
+def progress_line(action, relative, size=None, number=None, total=None, note=''):
+    """One progress line as the uploader logs it."""
+    action_column = f'{action:<{ACTION_COLUMN}}'
+    if number is None:
+        index_column = ' ' * INDEX_COLUMN
+    else:
+        index_column = f'{number:>{NUMBER_COLUMN}}/{total:<{NUMBER_COLUMN}}'
+    if size is None:
+        column = ' ' * SIZE_COLUMN
+    else:
+        column = pretty_size(size).rjust(SIZE_COLUMN)
+    suffix = f'  {note}' if note else ''
+    return f'INFO |   {action_column} {index_column} {column} {relative}{suffix}'
+
+
+def upload_run_log(
+        entries, version='aaaaaaaa', *, warmed=True, contract_read=False,
+        cleanup=(), summary=True, listing=True, listing_done=True,
+        sync=True, total=None, remote='cos-main', extra=()):
+    """Complete log of one upload run, including its optional cleanup section."""
+    lines = ['INFO | Update publish']
+    if listing:
+        lines.append(progress_line(
+            'LIST', 'LmeSzinc_Repo_master', number=1, total=1))
+    if listing_done:
+        lines.append('INFO | Update listing done')
+    if contract_read:
+        lines.append(progress_line(
+            'GET', MANIFEST_PACK, note='the contract of the mirror'))
+    if warmed:
+        lines.append('INFO | Update warmup done')
+    if sync:
+        lines.append('INFO | Update sync')
+    if total is None:
+        total = len(entries) + len(cleanup)
+    upload_count = 0
+    upload_size = 0
+    unchanged = 0
+    for index, entry in enumerate(entries, 1):
+        action, relative, size = entry[:3]
+        note = entry[3] if len(entry) > 3 else ''
+        if action in ('PUT', 'WOULD PUT'):
+            upload_count += 1
+            upload_size += size or 0
+        elif action == 'SAME':
+            unchanged += 1
+        lines.append(progress_line(
+            action, relative, size, number=index, total=total, note=note))
+    lines.extend(extra)
+    if summary:
+        retire_size = sum(entry[2] or 0 for entry in cleanup)
+        lines.append(
+            f'INFO | [{remote}] LmeSzinc_Repo_master: version={version} '
+            f'{upload_count} to upload ({pretty_size(upload_size)}), '
+            f'{unchanged} unchanged, {len(cleanup)} to retire ({pretty_size(retire_size)})')
+    if cleanup:
+        lines.append(' CLEANUP LMESZINC_REPO_MASTER '.center(100, '-'))
+        lines.append('INFO | CLEANUP LMESZINC_REPO_MASTER')
+        for offset, entry in enumerate(cleanup, len(entries) + 1):
+            action, relative, size = entry[:3]
+            note = entry[3] if len(entry) > 3 else ''
+            lines.append(progress_line(
+                action, relative, size, number=offset, total=total, note=note))
+    return '\n'.join(lines) + '\n'
+
+
+def first_upload_log(warmed=True, remote='cos-main'):
+    """Complete log of the first upload of the fixture generation."""
+    return upload_run_log([
+        ('PUT', FULL_PACK, 21),
+        ('PUT', UPDATE_PACK, 11),
+        ('PUT', WHEEL_PACK, 11),
+        ('PUT', BARRIER_PACK, 28, 'barrier'),
+        ('PUT', MANIFEST_PACK, 353, 'manifest'),
+    ], warmed=warmed, remote=remote)
+
+
+def same_upload_log(warmed=True, remote='cos-main'):
+    """Complete log of a run that skips every file of the fixture generation."""
+    return upload_run_log([
+        ('SAME', FULL_PACK, 21),
+        ('SAME', UPDATE_PACK, 11),
+        ('SAME', WHEEL_PACK, 11),
+        ('SAME', BARRIER_PACK, 28, 'barrier'),
+        ('SAME', MANIFEST_PACK, 353, 'manifest'),
+    ], warmed=warmed, remote=remote)
+
+
+def put_failure_lines(relative):
+    """Lines the serial store failure logs for one failing PUT."""
+    url = f'http://fake-cos.local:9000/pack/{CHANNEL}/{relative}'
+    key = f'pack/{CHANNEL}/{relative}'
+    return [
+        f'WARNING | Request to "{url}" failed (attempt 1/1): '
+        f"HTTPStatusError: Server error '500 Internal Server Error' for url '{url}'",
+        f'WARNING | Request to "{url}" failed (attempt 1/3): '
+        f"HTTPStatusError: Server error '500 Internal Server Error' for url '{url}'",
+        f'ERROR | [cos-main] LmeSzinc_Repo_master: CosError: Request of "{key}" '
+        'failed: 500 InternalError: injected put failure',
+    ]
+
+
+def dry_upload_log(warmed=True):
+    """Complete log of a dry run over the fixture generation."""
+    return upload_run_log([
+        ('WOULD PUT', FULL_PACK, 21),
+        ('WOULD PUT', UPDATE_PACK, 11),
+        ('WOULD PUT', WHEEL_PACK, 11),
+        ('WOULD PUT', BARRIER_PACK, 28, 'barrier'),
+        ('WOULD PUT', MANIFEST_PACK, 353, 'manifest'),
+    ], warmed=warmed)
+
+
+def updated_upload_log(
+        version='bbbbbbbb', *, with_wheel=True, manifest_size=307,
+        contract_read=True, warmed=True, cleanup=(), extra=()):
+    """Complete log of the switching run that publishes a new generation."""
+    entries = [('PUT', f'packrepo/{version}/full.pack', 21)]
+    if with_wheel:
+        entries.append(('SAME', WHEEL_PACK, 11))
+    entries.extend([
+        ('PUT', BARRIER_PACK, 28, 'barrier'),
+        ('PUT', MANIFEST_PACK, manifest_size, 'manifest'),
+    ])
+    return upload_run_log(
+        entries, version=version, warmed=warmed,
+        contract_read=contract_read, cleanup=cleanup, extra=extra)
+
+
+def current_upload_log(
+        version='bbbbbbbb', *, with_wheel=True, manifest_size=307,
+        contract_read=False, warmed=True, cleanup=(), extra=()):
+    """Complete log of a steady run that keeps the current generation."""
+    entries = [('SAME', f'packrepo/{version}/full.pack', 21)]
+    if with_wheel:
+        entries.append(('SAME', WHEEL_PACK, 11))
+    entries.extend([
+        ('SAME', BARRIER_PACK, 28, 'barrier'),
+        ('SAME', MANIFEST_PACK, manifest_size, 'manifest'),
+    ])
+    return upload_run_log(
+        entries, version=version, warmed=warmed,
+        contract_read=contract_read, cleanup=cleanup, extra=extra)
+
+
+def upload_banner(remote):
+    """Log lines of the beginning of one remote publication."""
+    remote_name = remote.upper()
+    return (
+        f' {f"PUBLISH LMESZINC_REPO_MASTER -> {remote_name}"} '.center(100, '-') + '\n'
+        f'INFO | PUBLISH LMESZINC_REPO_MASTER -> {remote_name}\n'
     )
-
-
-def info(data, md5=None):
-    """
-    What a mirror reports about an object.
-
-    Returns:
-        ObjectInfo: The info, its md5 the md5 of the data by default
-    """
-    return ObjectInfo(
-        size=len(data),
-        last_modified=0.0,
-        md5=md5 if md5 is not None else hashlib.md5(data).hexdigest(),
-    )
-
-
-def make_upload(generation, store, remote_name='cos-main', concurrency=1, local=None,
-                grace=3600):
-    """
-    A ChannelUpload of the workspace of the test.
-
-    The concurrency is 1 by default so the order of a run is the order of the
-    manifest: a test can then assert the requests in the order they are logged.
-
-    Args:
-        generation (Generation): The workspace to publish
-        store (ObjectStore): The store bound to it
-        remote_name (str): Name of the remote. Defaults to 'cos-main'
-        concurrency (int): Transfers in flight. Defaults to 1
-        local (LocalGeneration): The generation to share with another mirror of
-            the same channel. Defaults to None: one of its own
-        grace (int): Seconds a replaced generation keeps its grace. Defaults to
-            3600, the default of the config
-
-    Returns:
-        ChannelUpload: The upload, ready to run
-    """
-    local = local or LocalGeneration(generation.workspace, generation.latest, concurrency)
-    return ChannelUpload(
-        local, store, remote_name=remote_name, concurrency=concurrency, grace=grace)
-
-
-def keys_of(service):
-    """
-    Returns:
-        list[str]: The keys the service holds, sorted
-    """
-    return sorted(service.objects)
-
-
-def data_of(service, relative):
-    """
-    Returns:
-        bytes: The bytes the service holds for a key relative to the workspace
-    """
-    return service.objects[PREFIX + relative].data
-
-
-def requests_of(service):
-    """
-    Returns:
-        list[tuple]: (method, key) of every request the service served
-    """
-    listed = []
-    for method, path, _headers, _body in service.requests:
-        key = path.split('?')[0].lstrip('/')
-        if key.startswith(PREFIX):
-            key = key[len(PREFIX):]
-        else:
-            key = ''
-        listed.append((method, key))
-    return listed
 
 
 class TestCompare:
@@ -334,124 +418,6 @@ class TestGrace:
             await store.aclose()
 
 
-class TestCapabilities:
-    """A store that cannot prove an object is refused at the object, not guessed."""
-
-    @pytest.mark.trio
-    async def test_an_object_of_an_unknown_digest_is_refused(self, workspace, credentials_env,
-                                                             monkeypatch):
-        """A mirror that cannot prove a stored object fails the run.
-
-        The listing reports the size of the local file and no MD5, and the
-        store cannot prove the object: the run fails at the first file instead
-        of sending it again on every run.
-        """
-        inner = make_store(make_remote(), CHANNEL, credentials_env)
-        await make_upload(workspace, inner).run()
-        original_list = inner.list
-
-        async def list_objects(on_progress=None):
-            listing = await original_list()
-            objects = {
-                key: ObjectInfo(size=info.size, last_modified=info.last_modified)
-                for key, info in listing.objects.items()
-            }
-            return ObjectListing(objects=objects, server_date=listing.server_date)
-
-        monkeypatch.setattr(inner, 'list', list_objects)
-        try:
-            with pytest.raises(IncompleteStore):
-                await make_upload(workspace, inner).run()
-        finally:
-            await inner.aclose()
-
-    @pytest.mark.trio
-    async def test_a_write_is_proven_by_a_head_checksum_when_the_etag_is_not_a_digest(
-            self, workspace, credentials_env, monkeypatch):
-        """A store whose ETag stops being an MD5 has a second kind of proof.
-
-        The answer of the PUT carries no MD5 and the CRC64 of the stored
-        object; the store reads one HEAD per written object and compares the
-        value with the one the PUT reported — no object is downloaded.
-        """
-        inner = make_store(make_remote(), CHANNEL, credentials_env)
-        original = inner.put
-
-        async def put(relative, file, size, md5, **kwargs):
-            found = await original(relative, file, size, md5, **kwargs)
-            return ObjectInfo(
-                size=found.size, last_modified=found.last_modified,
-                checksum=found.checksum)
-
-        monkeypatch.setattr(inner, 'put', put)
-        try:
-            result = await make_upload(workspace, inner).run()
-        finally:
-            await inner.aclose()
-        assert result.status == STATUS_OK
-        requests = requests_of(credentials_env)
-        # one HEAD per written object, the barrier and the contract included
-        assert len([key for method, key in requests if method == 'HEAD']) == result.uploaded
-        assert data_of(credentials_env, 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl') == (
-            b'wheel bytes')
-
-    @pytest.mark.trio
-    async def test_a_checksum_that_changed_fails_the_run(self, workspace, credentials_env,
-                                                         monkeypatch):
-        """The object behind the key is not the one the PUT wrote."""
-        inner = make_store(make_remote(), CHANNEL, credentials_env)
-        original = inner.put
-
-        async def put(relative, file, size, md5, **kwargs):
-            found = await original(relative, file, size, md5, **kwargs)
-            return ObjectInfo(
-                size=found.size, last_modified=found.last_modified,
-                checksum=found.checksum)
-
-        async def head(key, on_progress=None):
-            return ObjectInfo(size=1, last_modified=0.0, checksum='0000')
-
-        monkeypatch.setattr(inner, 'put', put)
-        monkeypatch.setattr(inner.api, 'head', head)
-        try:
-            with pytest.raises(PublishError, match='was written but the mirror reports'):
-                await make_upload(workspace, inner).run()
-        finally:
-            await inner.aclose()
-
-
-class TestMissingBucket:
-    """A remote whose bucket does not exist is a config error, not an empty mirror."""
-
-    @pytest.mark.trio
-    async def test_the_run_is_a_config_error(self, workspace, credentials_env):
-        """The wrong Bucket or Region stops the pair before anything is written."""
-        credentials_env.bucket_missing = True
-        store = make_store(make_remote(), CHANNEL, credentials_env)
-        try:
-            with pytest.raises(ConfigError) as caught:
-                await make_upload(workspace, store).run()
-        finally:
-            await store.aclose()
-        assert 'does not exist' in str(caught.value)
-        assert 'Bucket' in str(caught.value)
-        assert [r for r in credentials_env.requests if r[0] == 'PUT'] == []
-
-    @pytest.mark.trio
-    async def test_the_run_stops_at_the_first_config_error(self, workspace, credentials_env,
-                                                          config):
-        """A publication of a misconfigured remote is refused at once.
-
-        It is not a failed pair: the reason names the bucket, and the run does
-        not continue with the next remote, because a retry cannot fix a value
-        the operator has to edit.
-        """
-        credentials_env.bucket_missing = True
-        with pytest.raises(ConfigError) as caught:
-            await UploadRun(config, client=credentials_env.client()).run()
-        assert 'does not exist' in str(caught.value)
-
-
 class TestGuards:
     """A workspace whose record does not name one complete generation is skipped."""
 
@@ -461,7 +427,9 @@ class TestGuards:
         workspace.remove(MANIFEST_KEY)
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json is not there yet\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -474,7 +442,9 @@ class TestGuards:
         workspace.remove(BARRIER_KEY)
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, {BARRIER_KEY} is not there yet\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -490,7 +460,11 @@ class TestGuards:
         workspace._write(BARRIER_KEY, b'bbbbbbbb' + stale[8:])
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json is version '
+                f'aaaaaaaa/{workspace.checksum[:12]}, {BARRIER_KEY} is '
+                f'bbbbbbbb/{workspace.checksum[:12]}\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -509,7 +483,10 @@ class TestGuards:
         ).write(workspace.path(MANIFEST_KEY))
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json names channel '
+                '"Someone_Else_master", the folder is "LmeSzinc_Repo_master"\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -528,7 +505,10 @@ class TestGuards:
         ).write(workspace.path(MANIFEST_KEY))
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, {BARRIER_KEY} '
+                'is not one of the published files\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -540,7 +520,10 @@ class TestGuards:
         workspace._write(MANIFEST_KEY, b'{"not": "a manifest"}')
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json is not a '
+                'manifest: Object missing required field `schema`\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -553,7 +536,10 @@ class TestGuards:
         workspace._write(BARRIER_KEY, b'x')
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json and {BARRIER_KEY} '
+                'are not one generation: the barrier is not the one the record would write\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -576,7 +562,10 @@ class TestGuards:
         ).write(workspace.path(MANIFEST_KEY))
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json lists '
+                f'"{FULL_PACK}" twice\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -595,7 +584,10 @@ class TestGuards:
         ).write(workspace.path(MANIFEST_KEY))
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json lists itself '
+                'as a published file\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -614,7 +606,10 @@ class TestGuards:
         ).write(workspace.path(MANIFEST_KEY))
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, manifest.json lists an '
+                'unusable path: Path component cannot be directory pointer: ".."\n')
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -627,7 +622,14 @@ class TestGuards:
         workspace.remove('wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl')
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21), ('PUT', UPDATE_PACK, 11)],
+                warmed=True, summary=False, total=5,
+                extra=[
+                    'INFO | [cos-main] LmeSzinc_Repo_master: skipped, the published file '
+                    f'is missing on the disk: {WHEEL_PACK}',
+                ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -646,7 +648,14 @@ class TestGuards:
         workspace.path(relative).makedirs(exist_ok=True)
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21), ('PUT', UPDATE_PACK, 11)],
+                warmed=True, summary=False, total=5,
+                extra=[
+                    f'INFO | [cos-main] LmeSzinc_Repo_master: skipped, cannot read "{relative}": '
+                    f"[Errno 21] Is a directory: '{workspace.path(relative)}'",
+                ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_SKIPPED
@@ -665,7 +674,7 @@ class TestGuards:
         workspace._write('wheel/leftover-0.1-py3-none-any.whl', b'leftover')
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -681,7 +690,7 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -703,7 +712,7 @@ class TestUpload:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert data_of(credentials_env, MANIFEST_KEY) == (
@@ -717,9 +726,9 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), same_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -732,13 +741,20 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write(workspace.version, {
                 **workspace.files,
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'other wheel',
             })
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log([
+                ('SAME', FULL_PACK, 21),
+                ('SAME', UPDATE_PACK, 11),
+                ('PUT', WHEEL_PACK, len(b'other wheel')),
+                ('SAME', BARRIER_PACK, 28, 'barrier'),
+                ('SAME', MANIFEST_PACK, 353, 'manifest'),
+            ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         puts = [key for method, key in requests_of(credentials_env)[before:] if method == 'PUT']
@@ -753,7 +769,7 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         keys = [key for method, key in requests_of(credentials_env) if method == 'PUT']
@@ -766,12 +782,18 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log([
+                ('PUT', 'packrepo/bbbbbbbb/full.pack', 21),
+                ('SAME', WHEEL_PACK, 11),
+                ('PUT', BARRIER_PACK, 28, 'barrier'),
+                ('PUT', MANIFEST_PACK, 307, 'manifest'),
+            ], version='bbbbbbbb', contract_read=True)
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -786,7 +808,7 @@ class TestUpload:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         manifest = credentials_env.objects[f'{PREFIX}{MANIFEST_KEY}']
@@ -811,7 +833,8 @@ class TestDryRun:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run(dry_run=True)
+            result = await run_logged(
+                make_upload(workspace, store), dry_upload_log(), dry_run=True)
         finally:
             await store.aclose()
         assert result.status == STATUS_DRY_RUN
@@ -830,7 +853,7 @@ class TestNoLocalState:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -846,9 +869,9 @@ class TestNoLocalState:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), same_upload_log())
         finally:
             await store.aclose()
         assert result.uploaded == 0
@@ -860,98 +883,15 @@ class TestNoLocalState:
         remote = make_remote()
         store = make_store(remote, CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             before = len(credentials_env.requests)
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), same_upload_log())
         finally:
             await store.aclose()
         requests = credentials_env.requests[before:]
         listing = [r for r in requests if r[0] == 'GET' and 'list-type=2' in r[1]]
         assert len(listing) == 1, requests
         assert [r for r in requests if r[0] == 'HEAD'] == []
-
-
-class TestCosNoReadback:
-    """A COS bucket with an MD5 ETag costs one PUT per file and no second request."""
-
-    @pytest.mark.trio
-    async def test_an_upload_is_one_put_and_no_head(self, workspace, credentials_env):
-        """Every written file is proven by its ETag, never by a HEAD or a GET.
-
-        The downlink of the bucket is billed and the uploader runs on one PUT
-        per file: the ETag of a single PUT is the MD5, so the answer of the PUT
-        is the whole verification. A fallback to a per-object request would
-        show up here.
-        """
-        store = make_store(make_remote(), CHANNEL, credentials_env)
-        try:
-            result = await make_upload(workspace, store).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        requests = requests_of(credentials_env)
-        assert [key for method, key in requests if method == 'PUT']
-        assert [key for method, key in requests if method == 'HEAD'] == []
-        # a listing is the only GET of the run, the readback would be another
-        reads = [
-            key for method, key in requests
-            if method == 'GET' and key and not key.startswith('?')
-        ]
-        assert reads == []
-
-    @pytest.mark.parametrize('concurrency', [1, MAX_CONCURRENCY])
-    @pytest.mark.trio
-    async def test_publish_never_calls_verify_or_verify_many(
-            self, workspace, credentials_env, concurrency):
-        """COS decides every key from the listing, never through verify()."""
-        store = make_store(make_remote(), CHANNEL, credentials_env)
-        calls = []
-
-        async def verify(relative, md5, info, on_progress=None):
-            calls.append(('verify', relative))
-            raise AssertionError(f'verify() must not be called for COS: {relative}')
-
-        async def verify_many(requests, on_progress=None):
-            calls.append(('verify_many', [request.relative for request in requests]))
-            raise AssertionError('verify_many() must not be called for COS')
-            yield  # pragma: no cover
-
-        store.verify = verify
-        store.verify_many = verify_many
-        try:
-            first = await make_upload(
-                workspace, store, concurrency=concurrency).run()
-            dry = await make_upload(
-                workspace, store, concurrency=concurrency).run(dry_run=True)
-            second = await make_upload(
-                workspace, store, concurrency=concurrency).run()
-            workspace.write('aaaaaaaa', {
-                **workspace.files,
-                'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'changed wheel',
-            })
-            changed = await make_upload(
-                workspace, store, concurrency=concurrency).run()
-        finally:
-            await store.aclose()
-        assert calls == []
-        assert first.status == STATUS_OK
-        assert first.uploaded == len(workspace.files) + 2
-        assert dry.status == STATUS_DRY_RUN
-        assert dry.uploaded == 0
-        assert dry.skipped == len(workspace.files) + 2
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert changed.status == STATUS_OK
-        assert changed.uploaded >= 1
-        assert not hasattr(store, 'verify_cdn')
-        assert not hasattr(store, 'cdn_api')
-        requests = requests_of(credentials_env)
-        assert [key for method, key in requests if method == 'HEAD'] == []
-        assert [
-            key for method, key in requests
-            if method == 'GET' and key and not key.startswith('?')
-        ] == []
 
 
 class TestProgress:
@@ -969,6 +909,7 @@ class TestProgress:
         store = make_store(make_remote(), CHANNEL, credentials_env)
         upload = make_upload(workspace, store)
         try:
+            await prewarm(upload.local)
             with logger.mock_capture_writer() as capture:
                 result = await upload.run()
         finally:
@@ -977,7 +918,10 @@ class TestProgress:
         assert result.uploaded == 5
         assert upload.total == 5
         assert capture.concat() == f"""\
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   PUT     1/5       21.00B packrepo/aaaaaaaa/full.pack
 INFO |   PUT     2/5       11.00B packrepo/aaaaaaaa/update_00000001.pack
 INFO |   PUT     3/5       11.00B wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl
@@ -992,7 +936,10 @@ INFO |   PUT     5/5    {pretty_size(manifest_size).rjust(SIZE_COLUMN)} manifest
         store = make_store(make_remote(), CHANNEL, credentials_env)
         upload = make_upload(workspace, store)
         try:
-            await upload.run()
+            await prewarm(upload.local)
+            with logger.mock_capture_writer() as first_capture:
+                await upload.run()
+            assert_upload_log(first_capture, first_upload_log(warmed=False))
             with logger.mock_capture_writer() as capture:
                 result = await upload.run()
         finally:
@@ -1001,7 +948,10 @@ INFO |   PUT     5/5    {pretty_size(manifest_size).rjust(SIZE_COLUMN)} manifest
         assert result.uploaded == 0
         assert upload.total == 5
         assert capture.concat() == f"""\
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   SAME    1/5       21.00B packrepo/aaaaaaaa/full.pack
 INFO |   SAME    2/5       11.00B packrepo/aaaaaaaa/update_00000001.pack
 INFO |   SAME    3/5       11.00B wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl
@@ -1016,6 +966,7 @@ INFO |   SAME    5/5    {pretty_size(manifest_size).rjust(SIZE_COLUMN)} manifest
         store = make_store(make_remote(), CHANNEL, credentials_env)
         upload = make_upload(workspace, store)
         try:
+            await prewarm(upload.local)
             with logger.mock_capture_writer() as capture:
                 result = await upload.run(dry_run=True)
         finally:
@@ -1024,7 +975,10 @@ INFO |   SAME    5/5    {pretty_size(manifest_size).rjust(SIZE_COLUMN)} manifest
         assert result.status == STATUS_DRY_RUN
         assert upload.total == 5
         assert capture.concat() == f"""\
+INFO | Update publish
 INFO |   LIST    1/1              {CHANNEL}
+INFO | Update listing done
+INFO | Update sync
 INFO |   WOULD PUT    1/5       21.00B packrepo/aaaaaaaa/full.pack
 INFO |   WOULD PUT    2/5       11.00B packrepo/aaaaaaaa/update_00000001.pack
 INFO |   WOULD PUT    3/5       11.00B wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl
@@ -1043,17 +997,24 @@ class TestRetire:
         """A run whose barrier is already in place retires the files it replaced."""
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
             # the run that switches the version leaves the retirement to the next one
-            switched = await make_upload(workspace, store).run()
+            switched = await run_logged(make_upload(workspace, store), updated_upload_log())
             assert switched.deleted == 0
             age_objects(credentials_env, 3600 + 1)
             with logger.mock_capture_writer() as capture:
                 result = await make_upload(workspace, store).run()
+            expected = current_upload_log(
+                'bbbbbbbb',
+                cleanup=[
+                    ('DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('DEL', UPDATE_PACK, 11),
+                ])
+            assert_upload_log(capture, expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1080,19 +1041,28 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             age_objects(credentials_env, 3600 + 1)
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
             })
-            switched = await make_upload(workspace, store).run()
+            switched = await run_logged(
+                make_upload(workspace, store),
+                updated_upload_log(with_wheel=False, manifest_size=247))
             assert switched.deleted == 0
             assert f'{PREFIX}packrepo/aaaaaaaa/full.pack' in credentials_env.objects
 
             # the barrier this run wrote has been in place for the grace: the
             # next run retires what it replaced
             age_objects(credentials_env, 3600 + 1)
-            result = await make_upload(workspace, store).run()
+            expected = current_upload_log(
+                'bbbbbbbb', with_wheel=False, manifest_size=247,
+                cleanup=[
+                    ('DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('DEL', UPDATE_PACK, 11),
+                    ('DEL', WHEEL_PACK, 11),
+                ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1114,12 +1084,16 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
             })
-            await make_upload(workspace, store).run()
-            result = await make_upload(workspace, store).run()
+            await run_logged(
+                make_upload(workspace, store),
+                updated_upload_log(with_wheel=False, manifest_size=247))
+            result = await run_logged(
+                make_upload(workspace, store),
+                current_upload_log('bbbbbbbb', with_wheel=False, manifest_size=247))
         finally:
             await store.aclose()
         assert result.deleted == 0
@@ -1138,14 +1112,14 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             # every object of the mirror is far older than the grace
             age_objects(credentials_env, 86400 * 7)
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            switched = await make_upload(workspace, store).run()
+            switched = await run_logged(make_upload(workspace, store), updated_upload_log())
         finally:
             await store.aclose()
         assert switched.status == STATUS_OK
@@ -1165,20 +1139,27 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             age_objects(credentials_env, 3600 + 1)
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            assert (await make_upload(workspace, store).run()).deleted == 0
+            switched = await run_logged(make_upload(workspace, store), updated_upload_log())
+            assert switched.deleted == 0
 
             age_objects(credentials_env, 3600 + 1)
             workspace.write('cccccccc', {
                 'packrepo/cccccccc/full.pack': b'full pack of cccccccc',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            result = await make_upload(workspace, store).run()
+            expected = updated_upload_log(
+                'cccccccc',
+                cleanup=[
+                    ('DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('DEL', UPDATE_PACK, 11),
+                ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1201,20 +1182,29 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             for version in ('bbbbbbbb', 'cccccccc'):
                 workspace.write(version, {
                     f'packrepo/{version}/full.pack': f'full pack of {version}'.encode(),
                     'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
                 })
-                assert (await make_upload(workspace, store).run()).deleted == 0
+                switched = await run_logged(
+                    make_upload(workspace, store), updated_upload_log(version))
+                assert switched.deleted == 0
 
             # the three generations are on the mirror, and the contract of the
             # last one has been in place for the grace
             assert f'{PREFIX}packrepo/aaaaaaaa/full.pack' in credentials_env.objects
             assert f'{PREFIX}packrepo/bbbbbbbb/full.pack' in credentials_env.objects
             age_objects(credentials_env, 3600 + 1)
-            result = await make_upload(workspace, store).run()
+            expected = current_upload_log(
+                'cccccccc',
+                cleanup=[
+                    ('DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('DEL', UPDATE_PACK, 11),
+                    ('DEL', 'packrepo/bbbbbbbb/full.pack', 21),
+                ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1235,7 +1225,7 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             # a newer barrier than the contract beside it: the switch of a run
             # that never published its contract
             credentials_env.objects[f'{PREFIX}{BARRIER_KEY}'].last_modified = 1.0
@@ -1243,7 +1233,9 @@ class TestRetire:
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
             })
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(
+                make_upload(workspace, store),
+                updated_upload_log(with_wheel=False, manifest_size=247))
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1260,10 +1252,10 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             age_objects(credentials_env, 3600 + 1)
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), same_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1281,13 +1273,13 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), updated_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1303,7 +1295,7 @@ class TestRetire:
         """An empty mirror has no previous generation to read or to keep."""
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1320,15 +1312,31 @@ class TestRetire:
         """
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), updated_upload_log())
             age_objects(credentials_env, 3600 + 1)
             credentials_env.fail_delete_keys = {f'{PREFIX}packrepo/aaaaaaaa/full.pack'}
-            result = await make_upload(workspace, store).run()
+            full_url = (
+                f'http://fake-cos.local:9000/pack/{CHANNEL}/packrepo/aaaaaaaa/full.pack')
+            extra = [
+                f'WARNING | Request to "{full_url}" failed (attempt 1/3): '
+                f"HTTPStatusError: Server error '500 Internal Server Error' for url '{full_url}'",
+                f'WARNING | [cos-main] LmeSzinc_Repo_master: cannot delete '
+                f'"packrepo/aaaaaaaa/full.pack": Request of '
+                f'"pack/{CHANNEL}/packrepo/aaaaaaaa/full.pack" failed: '
+                '500 InternalError: injected delete failure',
+            ]
+            expected = current_upload_log(
+                'bbbbbbbb',
+                cleanup=[
+                    ('DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('DEL', UPDATE_PACK, 11),
+                ], extra=extra)
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1342,15 +1350,22 @@ class TestRetire:
         """A dry run prints the keys it would delete and deletes nothing."""
         store = make_store(make_remote(), CHANNEL, credentials_env)
         try:
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), first_upload_log())
             workspace.write('bbbbbbbb', {
                 'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
                 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
             })
-            await make_upload(workspace, store).run()
+            await run_logged(make_upload(workspace, store), updated_upload_log())
             age_objects(credentials_env, 3600 + 1)
             with logger.mock_capture_writer() as capture:
                 result = await make_upload(workspace, store).run(dry_run=True)
+            expected = current_upload_log(
+                'bbbbbbbb',
+                cleanup=[
+                    ('WOULD DEL', 'packrepo/aaaaaaaa/full.pack', 21),
+                    ('WOULD DEL', UPDATE_PACK, 11),
+                ])
+            assert_upload_log(capture, expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_DRY_RUN
@@ -1378,7 +1393,10 @@ class TestStoreFailure:
         # the listing of the workspace succeeds, the first content file does not
         credentials_env.fail_put_keys = {f'{PREFIX}packrepo/aaaaaaaa/full.pack'}
         try:
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21)], warmed=True, summary=False,
+                total=5, extra=put_failure_lines(FULL_PACK))
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_FAILED
@@ -1391,7 +1409,15 @@ class TestStoreFailure:
         store = make_store(make_remote(), CHANNEL, credentials_env)
         credentials_env.fail_put_keys = {f'{PREFIX}packrepo/aaaaaaaa/full.pack'}
         try:
-            result = await make_upload(workspace, store, concurrency=4).run()
+            expected = upload_run_log(
+                [
+                    ('PUT', WHEEL_PACK, 11),
+                    ('PUT', FULL_PACK, 21),
+                    ('PUT', UPDATE_PACK, 11),
+                ], warmed=True, summary=False, total=5,
+                extra=put_failure_lines(FULL_PACK))
+            result = await run_logged(
+                make_upload(workspace, store, concurrency=4), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_FAILED
@@ -1404,7 +1430,10 @@ class TestStoreFailure:
         store = make_store(make_remote(), CHANNEL, credentials_env)
         credentials_env.fail_put_keys = {f'{PREFIX}packrepo/aaaaaaaa/full.pack'}
         try:
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21)], warmed=True, summary=False,
+                total=5, extra=put_failure_lines(FULL_PACK))
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         assert result.status == STATUS_FAILED
@@ -1428,8 +1457,12 @@ class TestVerify:
 
         monkeypatch.setattr(store, 'put', lying_put)
         try:
-            with pytest.raises(PublishError) as caught:
-                await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21)], warmed=True, summary=False, total=5)
+            with logger.mock_capture_writer() as capture:
+                with pytest.raises(PublishError) as caught:
+                    await make_upload(workspace, store).run()
+            assert_upload_log(capture, expected)
         finally:
             await store.aclose()
         assert 'was written but the mirror reports' in str(caught.value)
@@ -1451,14 +1484,25 @@ class TestResume:
         second = 'packrepo/aaaaaaaa/update_00000001.pack'
         credentials_env.fail_put_keys = {f'{PREFIX}{second}'}
         try:
-            failed = await make_upload(workspace, store).run()
+            expected = upload_run_log(
+                [('PUT', FULL_PACK, 21), ('PUT', UPDATE_PACK, 11)],
+                warmed=True, summary=False, total=5,
+                extra=put_failure_lines(UPDATE_PACK))
+            failed = await run_logged(make_upload(workspace, store), expected)
             assert failed.status == STATUS_FAILED
             assert f'{PREFIX}packrepo/aaaaaaaa/full.pack' in credentials_env.objects
             assert f'{PREFIX}{BARRIER_KEY}' not in credentials_env.objects
             assert f'{PREFIX}{MANIFEST_KEY}' not in credentials_env.objects
             credentials_env.fail_put_keys = set()
             before = len(credentials_env.requests)
-            result = await make_upload(workspace, store).run()
+            expected = upload_run_log([
+                ('SAME', FULL_PACK, 21),
+                ('PUT', UPDATE_PACK, 11),
+                ('PUT', WHEEL_PACK, 11),
+                ('PUT', BARRIER_PACK, 28, 'barrier'),
+                ('PUT', MANIFEST_PACK, 353, 'manifest'),
+            ])
+            result = await run_logged(make_upload(workspace, store), expected)
         finally:
             await store.aclose()
         puts = [key for method, key in requests_of(credentials_env)[before:] if method == 'PUT']
@@ -1485,10 +1529,14 @@ class TestRecord:
         store = make_store(make_remote(), CHANNEL, credentials_env)
         workspace.remove(MANIFEST_KEY)
         try:
-            first = await make_upload(workspace, store, local=local).run()
+            first = await run_logged(
+                make_upload(workspace, store, local=local),
+                'INFO | [cos-main] LmeSzinc_Repo_master: skipped, '
+                'manifest.json is not there yet\n')
             assert first.status == STATUS_SKIPPED
             workspace.write(workspace.version, workspace.files)
-            second = await make_upload(workspace, store, local=local).run()
+            second = await run_logged(
+                make_upload(workspace, store, local=local), first_upload_log())
         finally:
             await store.aclose()
         assert second.status == STATUS_OK
@@ -1502,7 +1550,12 @@ class TestRun:
     async def test_one_repo_one_remote(self, workspace, credentials_env, config):
         """The workspace of the config is published to the remote it names."""
         run = UploadRun(config, client=credentials_env.client())
-        results = await run.run()
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner(REMOTE) + first_upload_log())
+        with logger.mock_capture_writer() as capture:
+            results = await run.run()
+        assert_upload_log(capture, expected)
         assert [result.status for result in results] == [STATUS_OK]
         assert results[0].channel == CHANNEL
         assert results[0].remote == REMOTE
@@ -1522,9 +1575,29 @@ class TestRun:
         # the first remote the run reaches answers one request with a 500
         credentials_env.fail_next_requests = 1
         run = UploadRun(config, client=credentials_env.client())
-        with pytest.raises(PublishRunError) as caught:
-            await run.run()
-        assert [pair[1] for pair in caught.value.failed] == ['backup']
+        list_failure = (
+            f'WARNING | Request to "http://fake-cos.local:9000/?list-type=2&max-keys=1000'
+            f'&prefix=pack/{CHANNEL}/" failed (attempt 1/3): HTTPStatusError: '
+            "Server error '500 Internal Server Error' for url "
+            f"'http://fake-cos.local:9000/?list-type=2&max-keys=1000&prefix=pack/{CHANNEL}/'")
+        list_error = (
+            f'ERROR | [cos-main] LmeSzinc_Repo_master: PublishError: '
+            f'[cos-main] LmeSzinc_Repo_master: cannot list the workspace: '
+            'Request of "alasio-test-1250000000" failed: '
+            '500 InternalError: injected failure')
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner(REMOTE)
+            + upload_run_log(
+                [], warmed=True, summary=False, listing_done=False, sync=False,
+                extra=[list_failure, list_error])
+            + upload_banner('backup')
+            + first_upload_log(warmed=False, remote='backup'))
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(PublishRunError) as caught:
+                await run.run()
+        assert_upload_log(capture, expected)
+        assert [pair[1] for pair in caught.value.failed] == [REMOTE]
         # the other remote was published before the run reported the failure
         assert keys_of(credentials_env)
 
@@ -1537,8 +1610,13 @@ class TestRun:
         """
         config = write_config(
             run_dir, make_model({REMOTE: make_remote(Prefix='pack//x')}))
-        with pytest.raises(ConfigError, match='Prefix'):
-            await UploadRun(config, client=credentials_env.client()).run()
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner(REMOTE))
+        with logger.mock_capture_writer() as capture:
+            with pytest.raises(ConfigError, match='Prefix'):
+                await UploadRun(config, client=credentials_env.client()).run()
+        assert_upload_log(capture, expected)
         assert credentials_env.objects == {}
 
     @pytest.mark.trio
@@ -1551,8 +1629,32 @@ class TestRun:
         """
         config = write_config(
             run_dir, make_model(remotes={REMOTE: make_remote(), 'backup': make_remote()}))
-        results = await UploadRun(config, client=credentials_env.client()).run(remotes=[])
-        assert [result.remote for result in results] == ['backup', REMOTE]
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner(REMOTE) + first_upload_log()
+            + upload_banner('backup') + same_upload_log(warmed=False, remote='backup'))
+        with logger.mock_capture_writer() as capture:
+            results = await UploadRun(
+                config, client=credentials_env.client()).run(remotes=[])
+        assert_upload_log(capture, expected)
+        assert [result.remote for result in results] == [REMOTE, 'backup']
+        assert [result.status for result in results] == [STATUS_OK, STATUS_OK]
+
+    @pytest.mark.trio
+    async def test_remotes_are_published_in_the_config_order(
+            self, workspace, credentials_env, run_dir):
+        """The remotes are published in the order the Publish map names them, not sorted."""
+        config = write_config(
+            run_dir, make_model(remotes={'zeta': make_remote(), 'alpha': make_remote()}))
+        assert list(config.data.Publish) == ['zeta', 'alpha']
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner('zeta') + first_upload_log(remote='zeta')
+            + upload_banner('alpha') + same_upload_log(warmed=False, remote='alpha'))
+        with logger.mock_capture_writer() as capture:
+            results = await UploadRun(config, client=credentials_env.client()).run()
+        assert_upload_log(capture, expected)
+        assert [result.remote for result in results] == ['zeta', 'alpha']
         assert [result.status for result in results] == [STATUS_OK, STATUS_OK]
 
     @pytest.mark.trio
@@ -1560,7 +1662,13 @@ class TestRun:
         """A non-empty selection publishes to exactly those remotes."""
         config = write_config(
             run_dir, make_model(remotes={REMOTE: make_remote(), 'backup': make_remote()}))
-        results = await UploadRun(config, client=credentials_env.client()).run(remotes=['backup'])
+        expected = (
+            ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+            + upload_banner('backup') + first_upload_log(remote='backup'))
+        with logger.mock_capture_writer() as capture:
+            results = await UploadRun(
+                config, client=credentials_env.client()).run(remotes=['backup'])
+        assert_upload_log(capture, expected)
         assert [result.remote for result in results] == ['backup']
         assert results[0].status == STATUS_OK
 
@@ -1575,7 +1683,10 @@ class TestRun:
     async def test_a_repo_that_publishes_nowhere(self, workspace, credentials_env, run_dir):
         """An empty Remotes map is a run that does nothing, not a failure."""
         config = write_config(run_dir, make_model(remotes={}))
-        results = await UploadRun(config, client=credentials_env.client()).run()
+        expected = ' UPLOAD '.center(100, '=') + '\nINFO | UPLOAD\n'
+        with logger.mock_capture_writer() as capture:
+            results = await UploadRun(config, client=credentials_env.client()).run()
+        assert_upload_log(capture, expected)
         assert results == []
         assert keys_of(credentials_env) == []
 
@@ -1587,8 +1698,14 @@ class TestRun:
         so a run that trusted the result would publish with a value nobody
         wrote: the file is refused before any request.
         """
-        config = write_text_config(run_dir, BROKEN_VALUE_CONFIG)
-        config = PackRepoConfig(config.name)
+        file = write_text_config(run_dir, BROKEN_VALUE_CONFIG)
+        with logger.mock_capture_writer() as capture:
+            config = PackRepoConfig(file.name)
+        expected = ''.join(
+            f'WARNING | Invalid pack config value: {error}, file={file}\n'
+            for error in config.errors)
+        expected += f'INFO | Write config {file}\n'
+        assert capture.concat() == expected
         with pytest.raises(ConfigError, match='Concurrency'):
             await UploadRun(config, client=credentials_env.client()).run()
         assert keys_of(credentials_env) == []
@@ -1626,7 +1743,7 @@ class TestRemotePrefix:
         """
         store = make_store(make_remote(Prefix='pack'), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1644,7 +1761,7 @@ class TestRemotePrefix:
         """An empty Prefix makes the workspace the first segment of the key."""
         store = make_store(make_remote(Prefix=''), CHANNEL, credentials_env)
         try:
-            result = await make_upload(workspace, store).run()
+            result = await run_logged(make_upload(workspace, store), first_upload_log())
         finally:
             await store.aclose()
         assert result.status == STATUS_OK
@@ -1656,982 +1773,3 @@ class TestRemotePrefix:
             f'{CHANNEL}/wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl',
         ]
         assert not [key for key in credentials_env.objects if key.startswith('pack/')]
-
-
-@pytest.fixture
-async def fake_pan123():
-    """
-    A fake 123pan service for the business tests of this module.
-
-    Yields:
-        FakePan123WebDav: The service, its clients are closed when the test ends
-    """
-    service = FakePan123WebDav()
-    try:
-        yield service
-    finally:
-        await service.aclose()
-
-
-def pan123_direct_keys(fake_pan123):
-    """
-    Relative keys of the direct-link requests of a fake 123pan service.
-
-    Args:
-        fake_pan123 (FakePan123WebDav): The service
-
-    Returns:
-        list[str]: Workspace-relative keys, in request order
-    """
-    keys = []
-    prefix = CHANNEL + '/'
-    for _method, path, _headers, _body in fake_pan123.requests:
-        if not path.startswith(fake_pan123.direct_base_path + '/'):
-            continue
-        relative = path[len(fake_pan123.direct_base_path) + 1:].split('?')[0]
-        if relative.startswith(prefix):
-            relative = relative[len(prefix):]
-        keys.append(relative)
-    return keys
-
-
-def spy_verify_many(store):
-    """
-    Record the candidate keys passed to store.verify_many().
-
-    Args:
-        store (Pan123WebDavStore): The store to wrap
-
-    Returns:
-        list: One list of relative keys per verify_many() call
-    """
-    calls = []
-    original = store.verify_many
-
-    async def spy(requests, on_progress=None):
-        calls.append([request.relative for request in requests])
-        inner = original(requests, on_progress=on_progress)
-        try:
-            async for result in inner:
-                yield result
-        finally:
-            await inner.aclose()
-
-    store.verify_many = spy
-    return calls
-
-
-class TestPan123ListProgress:
-    """The listing walk of 123pan logs a line as each collection is requested."""
-
-    @pytest.mark.trio
-    async def test_every_collection_is_logged_before_its_request(
-            self, workspace, fake_pan123):
-        """The listing lines are static: sorted collections with consecutive numbers."""
-        store = fake_pan123.store(prefix=CHANNEL, concurrency=1)
-        try:
-            await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-            with logger.mock_capture_writer() as capture:
-                result = await make_upload(
-                    workspace, store, remote_name='pan123', concurrency=1).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert capture.concat() == f"""\
-INFO |   LIST    1/1              {CHANNEL}
-INFO |   LIST    2/3              packrepo
-INFO |   LIST    3/4              wheel
-INFO |   LIST    4/5              packrepo/aaaaaaaa
-INFO |   LIST    5/5              wheel/msgspec
-INFO |   LIST    6/6              wheel/msgspec/0.22.0
-INFO |   VARI                     packrepo/latest.pack  the stored object
-INFO |   VARI                     manifest.json  the stored object
-INFO |   VARI    1/5              packrepo/aaaaaaaa/full.pack  the stored object
-INFO |   SAME    1/5       21.00B packrepo/aaaaaaaa/full.pack
-INFO |   VARI    2/5              packrepo/aaaaaaaa/update_00000001.pack  the stored object
-INFO |   SAME    2/5       11.00B packrepo/aaaaaaaa/update_00000001.pack
-INFO |   VARI    3/5              wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl  the stored object
-INFO |   SAME    3/5       11.00B wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl
-INFO | [pan123] {CHANNEL}: version=aaaaaaaa 0 to upload (0.00B), 5 unchanged, 0 to retire (0.00B)
-INFO |   SAME    4/5       28.00B packrepo/latest.pack  barrier
-INFO |   SAME    5/5      353.00B manifest.json  manifest
-"""
-
-
-class TestCosListProgress:
-    """The COS listing logs a line before every page request."""
-
-    @pytest.mark.trio
-    async def test_every_page_is_logged_before_its_request(
-            self, workspace, credentials_env):
-        """A paginated listing prints LIST lines before each page request."""
-        store = make_store(make_remote(), CHANNEL, credentials_env)
-        store.PAGE_SIZE = 2
-        try:
-            await make_upload(workspace, store, remote_name='cos-main', concurrency=1).run()
-            with logger.mock_capture_writer() as capture:
-                result = await make_upload(
-                    workspace, store, remote_name='cos-main', concurrency=1).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert capture.concat() == f"""\
-INFO |   LIST    1/1              {CHANNEL}
-INFO |   LIST    2/2              {CHANNEL}
-INFO |   LIST    3/3              {CHANNEL}
-INFO |   SAME    1/5       21.00B packrepo/aaaaaaaa/full.pack
-INFO |   SAME    2/5       11.00B packrepo/aaaaaaaa/update_00000001.pack
-INFO |   SAME    3/5       11.00B wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl
-INFO | [cos-main] {CHANNEL}: version=aaaaaaaa 0 to upload (0.00B), 5 unchanged, 0 to retire (0.00B)
-INFO |   SAME    4/5       28.00B packrepo/latest.pack  barrier
-INFO |   SAME    5/5      353.00B manifest.json  manifest
-"""
-
-
-class TestConcurrentSync:
-    """The concurrent _sync() path: one verify_many() batch and immediate writes."""
-
-    @pytest.mark.trio
-    async def test_candidates_are_submitted_once(self, workspace, fake_pan123):
-        """Concurrent mode groups all listing-only candidates into one batch."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            first = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-            assert first.status == STATUS_OK
-            assert first.uploaded == len(workspace.files) + 2
-            assert pan123_direct_keys(fake_pan123) == []
-
-            calls = spy_verify_many(store)
-            before = len(fake_pan123.requests)
-            second = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-        finally:
-            await store.aclose()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert calls == [[
-            'packrepo/aaaaaaaa/full.pack',
-            'packrepo/aaaaaaaa/update_00000001.pack',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl',
-        ]]
-        # all five WebDAV slots are free for the three candidates: the whole
-        # batch is proven through the 302 digest, the direct link is never asked
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-        second_requests = fake_pan123.requests[before:]
-        assert not [request for request in second_requests if request[0] == 'PUT']
-
-    @pytest.mark.trio
-    async def test_write_proof_never_uses_the_direct_link(self, workspace, fake_pan123):
-        """A full publish proves its writes through the WebDAV 302 only."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            result = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert result.uploaded == len(workspace.files) + 2
-        assert pan123_direct_keys(fake_pan123) == []
-        assert set(fake_pan123.files) == {
-            f'{CHANNEL}/{relative}'
-            for relative in list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY]
-        }
-
-    @pytest.mark.trio
-    async def test_absent_and_resized_keys_use_the_listing_driven_path(
-            self, workspace, fake_pan123):
-        """An absent key uploads; a resized key is proven then replaced."""
-        wheel = 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl'
-        resized = 'packrepo/aaaaaaaa/full.pack'
-        missing = 'packrepo/aaaaaaaa/update_00000001.pack'
-        fake_pan123.store_file(f'{CHANNEL}/{wheel}', workspace.files[wheel])
-        fake_pan123.store_file(f'{CHANNEL}/{resized}', b'stale size differs')
-        store = fake_pan123.store(prefix=CHANNEL)
-        calls = spy_verify_many(store)
-        try:
-            result = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        # candidates are built from the listing alone: the resized key is proven
-        # too and its local size decides PUT after the proof comes back
-        assert calls == [[resized, wheel]]
-        assert result.uploaded == 4
-        assert result.skipped == 1
-        assert fake_pan123.file(f'{CHANNEL}/{missing}').data == workspace.files[missing]
-        assert fake_pan123.file(f'{CHANNEL}/{resized}').data == workspace.files[resized]
-        assert fake_pan123.file(f'{CHANNEL}/{wheel}').data == workspace.files[wheel]
-        # both candidates fit the free WebDAV slots: the proofs and every write
-        # proof go through the 302 digest, the direct link is never asked
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123)) == sorted([
-            resized, resized, wheel, missing, BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_same_entries_follow_the_log_order_when_proofs_finish_out_of_order(
-            self, workspace, fake_pan123):
-        """Proof results claim entries when their SAME lines are written."""
-        store = fake_pan123.store(
-            prefix=CHANNEL, concurrency={'get': 1, 'default': 8})
-        try:
-            first = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-            assert first.status == STATUS_OK
-            assert first.uploaded == len(workspace.files) + 2
-            full = 'packrepo/aaaaaaaa/full.pack'
-            gate = trio.Event()
-            fake_pan123.get_gate = gate
-            fake_pan123.get_gate_keys = {f'{CHANNEL}/{full}'}
-            runs = []
-
-            async def run():
-                runs.append(await make_upload(
-                    workspace, store, remote_name='pan123',
-                    concurrency=MAX_CONCURRENCY).run())
-
-            with logger.mock_capture_writer() as capture:
-                with trio.fail_after(5):
-                    async with trio.open_nursery() as nursery:
-                        nursery.start_soon(run)
-                        while len(re.findall(
-                                r'\bSAME\s+\d+/5\b', capture.concat())) < 2:
-                            await trio.sleep(0)
-                        early = re.findall(
-                            r'SAME\s+(\d+)/5\s+\S+\s+(\S+)', capture.concat())
-                        assert [number for number, _key in early] == ['1', '2']
-                        assert full not in [key for _number, key in early]
-                        gate.set()
-        finally:
-            await store.aclose()
-        assert runs[0].status == STATUS_OK
-        assert runs[0].uploaded == 0
-        assert runs[0].skipped == len(workspace.files) + 2
-        text = capture.concat()
-        assert 'VARI    1/5' not in text
-        assert f'VARI                     {full}' in text
-        same = re.findall(r'SAME\s+(\d+)/5\s+\S+\s+(\S+)', text)
-        assert [number for number, _key in same] == ['1', '2', '3', '4', '5']
-        assert same[2][1] == full
-
-    @pytest.mark.trio
-    async def test_vari_lines_follow_the_proofs_in_flight(self, workspace, fake_pan123):
-        """Candidate VARI lines print when their proof starts, not for the batch."""
-        store = fake_pan123.store(
-            prefix=CHANNEL, readback_max_bytes=0, concurrency={'get': 1})
-        try:
-            first = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-            assert first.status == STATUS_OK
-            full = 'packrepo/aaaaaaaa/full.pack'
-            gate = trio.Event()
-            fake_pan123.get_gate = gate
-            fake_pan123.get_gate_keys = {f'{CHANNEL}/{full}'}
-            runs = []
-
-            async def run():
-                runs.append(await make_upload(
-                    workspace, store, remote_name='pan123',
-                    concurrency=MAX_CONCURRENCY).run())
-
-            with logger.mock_capture_writer() as capture:
-                with trio.fail_after(5):
-                    async with trio.open_nursery() as nursery:
-                        nursery.start_soon(run)
-                        while f'VARI                     {full}' not in capture.concat():
-                            await trio.sleep(0)
-                        await trio.testing.wait_all_tasks_blocked()
-                        candidates = [
-                            line for line in capture.concat().splitlines()
-                            if '|   VARI ' in line
-                            and ('packrepo/aaaaaaaa/' in line or 'wheel/' in line)]
-                        assert len(candidates) == 1, capture.concat()
-                        assert full in candidates[0]
-                        gate.set()
-        finally:
-            await store.aclose()
-        assert runs[0].status == STATUS_OK
-        assert runs[0].uploaded == 0
-        assert runs[0].skipped == len(workspace.files) + 2
-        text = capture.concat()
-        vari_candidates = [
-            line for line in text.splitlines()
-            if '|   VARI ' in line
-            and ('packrepo/aaaaaaaa/' in line or 'wheel/' in line)]
-        assert len(vari_candidates) == 3, text
-        assert re.findall(r'\bSAME\s+(\d+)/5\b', text) == ['1', '2', '3', '4', '5']
-
-    @pytest.mark.trio
-    async def test_put_lines_wait_for_the_upload_request(
-            self, workspace, fake_pan123, monkeypatch):
-        """A queued upload prints its PUT line only when the request is sent."""
-        store = fake_pan123.store(
-            prefix=CHANNEL, concurrency={'default': 8, 'upload': 1})
-        original_request = store.api._client.request
-        started = trio.Event()
-        release = trio.Event()
-
-        async def gated_request(method, url, **kwargs):
-            if method == 'PUT' and not release.is_set():
-                started.set()
-                await release.wait()
-            return await original_request(method, url, **kwargs)
-
-        monkeypatch.setattr(store.api._client, 'request', gated_request)
-        upload = make_upload(
-            workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY)
-        results = []
-        try:
-            with logger.mock_capture_writer() as capture:
-                with trio.fail_after(5):
-                    async with trio.open_nursery() as nursery:
-                        async def run():
-                            results.append(await upload.run())
-
-                        nursery.start_soon(run)
-                        await started.wait()
-                        await trio.testing.wait_all_tasks_blocked()
-                        lines = [
-                            line for line in capture.concat().splitlines()
-                            if '|   PUT ' in line]
-                        assert len(lines) == 1, capture.concat()
-                        release.set()
-        finally:
-            await store.aclose()
-        assert results[0].status == STATUS_OK
-        assert results[0].uploaded == len(workspace.files) + 2
-        entries = [
-            int(number) for number in re.findall(r'\bPUT\s+(\d+)/5\b', capture.concat())]
-        assert entries == [1, 2, 3, 4, 5]
-
-    @pytest.mark.trio
-    async def test_network_proof_runs_while_local_files_are_still_reading(
-            self, workspace, fake_pan123):
-        """The proof starts from the listing; a pending local read blocks only its own result."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        first = await make_upload(
-            workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY).run()
-        assert first.status == STATUS_OK
-        blocked = 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl'
-        gate = trio.Event()
-        local = LocalGeneration(workspace.workspace, workspace.latest, MAX_CONCURRENCY)
-        original_item = local.item
-
-        async def blocked_item(relative):
-            if relative == blocked:
-                await gate.wait()
-            return await original_item(relative)
-
-        local.item = blocked_item
-        upload = make_upload(
-            workspace, store, remote_name='pan123',
-            concurrency=MAX_CONCURRENCY, local=local)
-        runs = []
-        all_done = trio.Event()
-
-        async def run():
-            try:
-                runs.append(await upload.run())
-            finally:
-                all_done.set()
-
-        before = len(fake_pan123.requests)
-        try:
-            with logger.mock_capture_writer() as capture:
-                async with trio.open_nursery() as nursery:
-                    nursery.start_soon(run)
-                    with trio.fail_after(5):
-                        # the barrier, the contract and all three candidates were
-                        # proven through the WebDAV digest while the local read of
-                        # the blocked key is still pending
-                        while len(pan123_digest_keys(fake_pan123, before)) < 5:
-                            await trio.sleep(0)
-                    assert not all_done.is_set()
-                    await trio.testing.wait_all_tasks_blocked()
-                    lines = capture.concat().splitlines()
-                    assert not [
-                        line for line in lines
-                        if blocked in line and ('SAME' in line or 'PUT' in line)
-                    ]
-                    # the batch summary waits for the pending decision line
-                    assert 'readback:' not in capture.concat(), capture.concat()
-                    gate.set()
-                    with trio.fail_after(5):
-                        await all_done.wait()
-            assert runs[0].status == STATUS_OK
-            assert runs[0].uploaded == 0
-            assert runs[0].skipped == len(workspace.files) + 2
-            assert pan123_direct_keys(fake_pan123) == []
-            assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-                list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-            lines = capture.concat().splitlines()
-            blocked_same = [
-                index for index, line in enumerate(lines)
-                if ' SAME ' in line and blocked in line]
-            summary = [
-                index for index, line in enumerate(lines) if 'readback:' in line]
-            assert len(blocked_same) == 1 and len(summary) == 1, capture.concat()
-            assert blocked_same[0] < summary[0]
-        finally:
-            await store.aclose()
-
-    @pytest.mark.trio
-    async def test_dry_run_verifies_without_writing(self, workspace, fake_pan123):
-        """A concurrent dry run proves the existing mirror and writes nothing."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-            before = len(fake_pan123.requests)
-            with logger.mock_capture_writer() as capture:
-                result = await make_upload(
-                    workspace, store, remote_name='pan123',
-                    concurrency=MAX_CONCURRENCY).run(dry_run=True)
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_DRY_RUN
-        assert result.uploaded == 0
-        assert result.skipped == len(workspace.files) + 2
-        requests = fake_pan123.requests[before:]
-        assert not [request for request in requests if request[0] == 'PUT']
-        lines = capture.concat().splitlines()
-        entries = sorted(
-            int(number) for line in lines
-            for number, _total in re.findall(r'\bSAME\s+(\d+)/(\d+)\b', line))
-        assert entries == list(range(1, len(workspace.files) + 3))
-
-    @pytest.mark.trio
-    async def test_a_concurrent_dry_run_reports_would_put_lines(
-            self, workspace, fake_pan123):
-        """A dry run that would write prints WOULD PUT for both paths."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-            workspace.write('bbbbbbbb', {
-                'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
-                'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'other wheel bytes',
-            })
-            before = len(fake_pan123.requests)
-            upload = make_upload(
-                workspace, store, remote_name='pan123', concurrency=MAX_CONCURRENCY)
-            with logger.mock_capture_writer() as capture:
-                result = await upload.run(dry_run=True)
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_DRY_RUN
-        assert result.uploaded == len(workspace.files) + 2
-        requests = fake_pan123.requests[before:]
-        assert not [request for request in requests if request[0] == 'PUT']
-        text = capture.concat()
-        assert '|   PUT ' not in text
-        would_puts = re.findall(
-            r'\|   WOULD PUT\s+(\d+)/(\d+)\s+\S+\s+(\S+)', text)
-        assert len(would_puts) == upload.total == len(workspace.files) + 2
-        assert [int(number) for number, _total, _key in would_puts] == list(
-            range(1, upload.total + 1))
-        keys = [key for _number, _total, key in would_puts]
-        for relative in list(workspace.files) + ['packrepo/latest.pack', 'manifest.json']:
-            assert relative in keys, text
-
-    @pytest.mark.trio
-    async def test_progress_entries_stay_continuous_with_same_and_put(
-            self, workspace, fake_pan123):
-        """Every content, barrier and contract entry is numbered once, 1..N."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-            workspace.write('aaaaaaaa', {
-                **workspace.files,
-                'packrepo/aaaaaaaa/full.pack': b'changed full pack',
-                'packrepo/aaaaaaaa/extra.pack': b'extra pack',
-                'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'other bytes',
-            })
-            before = len(fake_pan123.requests)
-            with logger.mock_capture_writer() as capture:
-                result = await make_upload(
-                    workspace, store, remote_name='pan123',
-                    concurrency=MAX_CONCURRENCY).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert result.uploaded == 4
-        assert result.skipped == 2
-        lines = capture.concat().splitlines()
-        result_entries = sorted(
-            int(number) for line in lines
-            for number in re.findall(r'\b(?:SAME|PUT)\s+(\d+)/6\b', line))
-        assert result_entries == list(range(1, 7))
-        # the three candidates fit the free WebDAV slots: they are proven by
-        # the 302 digest and the direct link is never asked
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted([
-            BARRIER_KEY,
-            MANIFEST_KEY,
-            'packrepo/aaaaaaaa/full.pack',
-            'packrepo/aaaaaaaa/full.pack',
-            'packrepo/aaaaaaaa/update_00000001.pack',
-            'packrepo/aaaaaaaa/extra.pack',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl',
-        ])
-
-    @pytest.mark.trio
-    async def test_serial_mode_keeps_the_existing_resolve_path(
-            self, workspace, fake_pan123):
-        """concurrency=1 compares through listing and verify(), never verify_many()."""
-        store = fake_pan123.store(prefix=CHANNEL)
-        try:
-            await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-
-            def forbidden(requests):
-                raise AssertionError('verify_many must not run with concurrency=1')
-
-            store.verify_many = forbidden
-            before = len(fake_pan123.requests)
-            result = await make_upload(
-                workspace, store, remote_name='pan123', concurrency=1).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert result.uploaded == 0
-        assert result.skipped == len(workspace.files) + 2
-        requests = fake_pan123.requests[before:]
-        # serial mode asks every candidate through the WebDAV digest; the
-        # direct link is never touched
-        assert pan123_direct_keys(fake_pan123) == []
-        assert [request for request in requests if request[0] == 'PUT'] == []
-
-    @pytest.mark.trio
-    async def test_listing_with_md5_decides_without_verify_many(
-            self, workspace, credentials_env):
-        """A COS listing proves every key with the MD5 of its ETag, zero proofs."""
-        first_store = make_store(make_remote(), CHANNEL, credentials_env)
-        try:
-            await make_upload(workspace, first_store).run()
-        finally:
-            await first_store.aclose()
-        store = make_store(make_remote(), CHANNEL, credentials_env)
-        calls = spy_verify_many(store)
-        before = len(credentials_env.requests)
-        try:
-            result = await make_upload(
-                workspace, store, concurrency=MAX_CONCURRENCY).run()
-        finally:
-            await store.aclose()
-        assert result.status == STATUS_OK
-        assert result.uploaded == 0
-        assert calls == []
-        requests = credentials_env.requests[before:]
-        assert not [request for request in requests if request[0] in ('PUT', 'HEAD')]
-        assert not [request for request in requests
-                    if request[0] == 'GET' and 'list-type=2' not in request[1]]
-
-
-# the environment prefix of the webdav remote of the upload tests
-WEBDAV_ENV_PREFIX = 'ALASIO_TEST_WEBDAV'
-
-
-def make_webdav_remote(fake_pan123, **kwargs):
-    """
-    The remote of a fake 123pan service.
-
-    Args:
-        fake_pan123 (FakePan123WebDav): The service
-        **kwargs: Overrides of the config fields
-
-    Returns:
-        WebDavRemote: The remote
-    """
-    fields = dict(
-        BaseUrl=fake_pan123.base_url,
-        DirectBaseUrl=fake_pan123.direct_base_url,
-        EnvPrefix=WEBDAV_ENV_PREFIX,
-    )
-    fields.update(kwargs)
-    return WebDavRemote(**fields)
-
-
-def pan123_digest_keys(fake_pan123, since=0):
-    """
-    Relative keys of the WebDAV 302 digest requests of a fake 123pan service.
-
-    Args:
-        fake_pan123 (FakePan123WebDav): The service
-        since (int): Only requests from this index of the request log onwards.
-            Defaults to 0
-
-    Returns:
-        list[str]: Workspace-relative keys, in request order
-    """
-    keys = []
-    prefix = CHANNEL + '/'
-    for method, path, headers, _body in fake_pan123.requests[since:]:
-        if method != 'GET' or headers.get('range') != 'bytes=0-0':
-            continue
-        if not path.startswith(fake_pan123.base_path + '/'):
-            continue
-        relative = path[len(fake_pan123.base_path) + 1:].split('?')[0]
-        if relative.startswith(prefix):
-            relative = relative[len(prefix):]
-        keys.append(relative)
-    return keys
-
-
-def age_pan123(fake_pan123, seconds):
-    """
-    Move every file of a fake 123pan service into the past.
-
-    Args:
-        fake_pan123 (FakePan123WebDav): The service
-        seconds (int): Seconds to subtract from every last_modified
-    """
-    for obj in fake_pan123.files.values():
-        obj.last_modified -= int(seconds)
-
-
-@pytest.fixture
-def webdav_credentials(fake_pan123, monkeypatch):
-    """
-    The webdav credentials of a fake 123pan service in the environment.
-
-    Args:
-        fake_pan123 (FakePan123WebDav): The service
-        monkeypatch (pytest.MonkeyPatch): The fixture of the test
-    """
-    monkeypatch.setenv(f'{WEBDAV_ENV_PREFIX}_USERNAME', fake_pan123.username)
-    monkeypatch.setenv(f'{WEBDAV_ENV_PREFIX}_PASSWORD', fake_pan123.password)
-
-
-class TestWebDavUpload:
-    """A 123pan remote published from the config through WebDavDriver."""
-
-    @pytest.mark.trio
-    async def test_a_full_publish_goes_through_the_configured_remote(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """The config names a webdav remote; UploadRun builds it and uploads all."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        [result] = await UploadRun(config, client=fake_pan123.client()).run()
-        assert result.status == STATUS_OK
-        assert result.channel == CHANNEL
-        assert result.remote == 'pan123'
-        assert result.uploaded == len(workspace.files) + 2
-        assert result.skipped == 0
-        expected = sorted(
-            f'{CHANNEL}/{relative}'
-            for relative in list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-        assert fake_pan123.keys() == expected
-        for relative, data in workspace.files.items():
-            assert fake_pan123.file(f'{CHANNEL}/{relative}').data == data
-        # every write is proven through the 302 digest; no direct-link request
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_a_second_run_proves_through_the_webdav_digest(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """An unchanged workspace fits the WebDAV slots and writes nothing."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        assert pan123_direct_keys(fake_pan123) == []
-        before = len(fake_pan123.requests)
-        [second] = await UploadRun(config, client=client).run()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        requests = fake_pan123.requests[before:]
-        assert [request for request in requests if request[0] == 'PUT'] == []
-        # the default remote concurrency is 8: the three candidates fit the
-        # free WebDAV slots, so every proof stays on the free 302 digest
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_a_changed_file_of_the_same_size_is_uploaded_again(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """The read-back MD5 of another content decides the upload."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        wheel = 'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl'
-        changed = b'other wheel'
-        assert len(changed) == len(workspace.files[wheel])
-        atomic_write(workspace.path(wheel), changed)
-        before = len(fake_pan123.requests)
-        [result] = await UploadRun(config, client=client).run()
-        assert result.status == STATUS_OK
-        assert result.uploaded == 1
-        assert result.skipped == len(workspace.files) + 1
-        assert fake_pan123.file(f'{CHANNEL}/{wheel}').data == changed
-        # the three candidates fit the free WebDAV slots: the changed wheel is
-        # proven through the 302 digest, uploaded, and proved again through it
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            [BARRIER_KEY, MANIFEST_KEY,
-             'packrepo/aaaaaaaa/full.pack',
-             'packrepo/aaaaaaaa/update_00000001.pack',
-             wheel, wheel])
-
-    @pytest.mark.trio
-    @pytest.mark.parametrize('kwargs', [
-        {'DirectBaseUrl': ''},
-        {'ReadbackMaxBytes': 0},
-    ])
-    async def test_readback_can_be_disabled_from_the_config(
-            self, workspace, fake_pan123, webdav_credentials, run_dir, kwargs):
-        """An empty DirectBaseUrl or a zero bound proves everything via 302."""
-        remote = make_webdav_remote(fake_pan123, **kwargs)
-        config = write_config(run_dir, make_model({'pan123': remote}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        before = len(fake_pan123.requests)
-        [second] = await UploadRun(config, client=client).run()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_a_config_without_direct_base_url_still_publishes(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """DirectBaseUrl is optional: without it every proof uses the WebDAV digest."""
-        remote = WebDavRemote(
-            BaseUrl=fake_pan123.base_url, EnvPrefix=WEBDAV_ENV_PREFIX)
-        assert remote.DirectBaseUrl == ''
-        config = write_config(run_dir, make_model({'pan123': remote}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        assert first.uploaded == len(workspace.files) + 2
-        before = len(fake_pan123.requests)
-        [second] = await UploadRun(config, client=client).run()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_a_broken_direct_link_falls_back_to_the_digest(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """A direct link answering 403 code 1023 still proves every key by 302."""
-        # two WebDAV slots hold the two largest candidates; the smallest one
-        # overflows to the direct link, which fails and falls back to the 302
-        remote = make_webdav_remote(fake_pan123, Concurrency=2)
-        config = write_config(run_dir, make_model({'pan123': remote}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        fake_pan123.direct_unavailable = True
-        before = len(fake_pan123.requests)
-        with logger.mock_capture_writer() as capture:
-            [second] = await UploadRun(config, client=client).run()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert sorted(pan123_direct_keys(fake_pan123)) == sorted(
-            ['packrepo/aaaaaaaa/update_00000001.pack'])
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-        # one fallback is below the breaker threshold of three
-        assert 'CDN readback disabled for this batch' not in capture.concat()
-        assert 'via cdn' not in capture.concat()
-
-    @pytest.mark.trio
-    async def test_serial_concurrency_publishes_and_skips_through_the_driver(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """concurrency=1 runs the serial resolve path on the configured remote."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client, concurrency=1).run()
-        assert first.status == STATUS_OK
-        assert first.uploaded == len(workspace.files) + 2
-        before = len(fake_pan123.requests)
-        [second] = await UploadRun(config, client=client, concurrency=1).run()
-        assert second.status == STATUS_OK
-        assert second.uploaded == 0
-        assert second.skipped == len(workspace.files) + 2
-        assert pan123_direct_keys(fake_pan123) == []
-        assert sorted(pan123_digest_keys(fake_pan123, before)) == sorted(
-            list(workspace.files) + [BARRIER_KEY, MANIFEST_KEY])
-
-    @pytest.mark.trio
-    async def test_the_configured_readback_concurrency_bounds_the_readbacks(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """ReadbackConcurrency caps the direct-link readbacks in flight."""
-        files = {
-            f'packrepo/aaaaaaaa/w{index:02d}.pack': f'content {index}'.encode()
-            for index in range(8)
-        }
-        workspace.write('aaaaaaaa', files)
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        # two WebDAV slots and two CDN slots prove the eight unchanged files:
-        # the direct link holds two reads and admits no third while they wait
-        remote = make_webdav_remote(
-            fake_pan123, Concurrency=2, ReadbackConcurrency=2)
-        config = write_config(run_dir, make_model({'pan123': remote}))
-        fake_pan123.get_gate = trio.Event()
-        fake_pan123.get_gate_keys = {f'{CHANNEL}/{relative}' for relative in files}
-        fake_pan123.direct_gate = trio.Event()
-        request_before = len(fake_pan123.requests)
-        direct_before = len(pan123_direct_keys(fake_pan123))
-        results = []
-
-        async def run():
-            results.extend(await UploadRun(config, client=client).run())
-
-        with logger.mock_capture_writer():
-            async with trio.open_nursery() as nursery:
-                nursery.start_soon(run)
-                with trio.fail_after(5):
-                    while (
-                            len(pan123_digest_keys(fake_pan123, request_before)) < 2
-                            or len(pan123_direct_keys(fake_pan123)) - direct_before < 2):
-                        await trio.sleep(0)
-                for _ in range(10):
-                    await trio.sleep(0)
-                assert len(pan123_direct_keys(fake_pan123)) - direct_before == 2
-                fake_pan123.get_gate.set()
-                fake_pan123.direct_gate.set()
-        assert [result.status for result in results] == [STATUS_OK]
-
-    @pytest.mark.trio
-    async def test_the_old_generation_is_retired_with_its_collections(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """A generation switched long ago is deleted and its empty folders go."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        workspace.write('bbbbbbbb', {
-            'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
-        })
-        [switched] = await UploadRun(config, client=client).run()
-        assert switched.status == STATUS_OK
-        assert switched.deleted == 0
-        assert fake_pan123.file(f'{CHANNEL}/packrepo/aaaaaaaa/full.pack') is not None
-        age_pan123(fake_pan123, 3600 + 1)
-        with logger.mock_capture_writer() as capture:
-            [result] = await UploadRun(config, client=client).run()
-        assert result.status == STATUS_OK
-        assert result.deleted == 2
-        assert fake_pan123.file(f'{CHANNEL}/packrepo/aaaaaaaa/full.pack') is None
-        assert fake_pan123.file(
-            f'{CHANNEL}/packrepo/aaaaaaaa/update_00000001.pack') is None
-        assert fake_pan123.file(
-            f'{CHANNEL}/packrepo/bbbbbbbb/full.pack').data == b'full pack of bbbbbbbb'
-        assert f'{CHANNEL}/packrepo/aaaaaaaa' not in fake_pan123.dirs
-        assert f'{CHANNEL}/packrepo/bbbbbbbb' in fake_pan123.dirs
-        lines = capture.concat().splitlines()
-        deletes = [line for line in lines if '|   DEL ' in line]
-        rmdirs = [line for line in lines if '|   RMDIR ' in line]
-        assert len(deletes) == 2, capture.concat()
-        assert len(rmdirs) == 1, capture.concat()
-        assert 'RMDIR    7/7              packrepo/aaaaaaaa' in rmdirs[0]
-        assert lines.index(deletes[-1]) < lines.index(rmdirs[0])
-
-    @pytest.mark.trio
-    async def test_an_empty_collection_left_by_a_failed_removal_is_retried(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """The next listing rebuilds the leftover collection; no state crosses runs."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        workspace.write('bbbbbbbb', {
-            'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
-        })
-        [switched] = await UploadRun(config, client=client).run()
-        assert switched.status == STATUS_OK
-        age_pan123(fake_pan123, 3600 + 1)
-        old_folder = f'{CHANNEL}/packrepo/aaaaaaaa'
-        fake_pan123.fail_delete_keys.add(old_folder)
-        with logger.mock_capture_writer():
-            [failed] = await UploadRun(config, client=client).run()
-        assert failed.status == STATUS_OK
-        assert failed.deleted == 2
-        assert old_folder in fake_pan123.dirs
-        assert fake_pan123.file(f'{old_folder}/full.pack') is None
-        fake_pan123.fail_delete_keys.clear()
-        with logger.mock_capture_writer() as capture:
-            [retried] = await UploadRun(config, client=client).run()
-        assert retried.status == STATUS_OK
-        assert retried.deleted == 0
-        assert old_folder not in fake_pan123.dirs
-        assert re.search(
-            r'\|   RMDIR\s+5/5\s+packrepo/aaaaaaaa', capture.concat())
-
-    @pytest.mark.trio
-    async def test_a_dry_run_reports_folders_without_removing_them(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """A dry run prints WOULD RMDIR and sends no DELETE or PROPFIND for it."""
-        config = write_config(
-            run_dir, make_model({'pan123': make_webdav_remote(fake_pan123)}))
-        client = fake_pan123.client()
-        [first] = await UploadRun(config, client=client).run()
-        assert first.status == STATUS_OK
-        workspace.write('bbbbbbbb', {
-            'packrepo/bbbbbbbb/full.pack': b'full pack of bbbbbbbb',
-            'wheel/msgspec/0.22.0/msgspec-0.22.0-py3-none-any.whl': b'wheel bytes',
-        })
-        [switched] = await UploadRun(config, client=client).run()
-        assert switched.status == STATUS_OK
-        age_pan123(fake_pan123, 3600 + 1)
-        before = len(fake_pan123.requests)
-        with logger.mock_capture_writer() as capture:
-            [result] = await UploadRun(config, client=client).run(dry_run=True)
-        assert result.status == STATUS_DRY_RUN
-        assert result.deleted == 2
-        text = capture.concat()
-        deleted = re.findall(
-            r'\|   WOULD DEL\s+(\d+)/7\s+\S+\s+(\S+)', text)
-        assert [number for number, _key in deleted] == ['5', '6']
-        assert sorted(key for _number, key in deleted) == [
-            'packrepo/aaaaaaaa/full.pack',
-            'packrepo/aaaaaaaa/update_00000001.pack',
-        ]
-        assert 'WOULD RMDIR    7/7              packrepo/aaaaaaaa' in text
-        assert f'{CHANNEL}/packrepo/aaaaaaaa/full.pack' in fake_pan123.files
-        assert f'{CHANNEL}/packrepo/aaaaaaaa' in fake_pan123.dirs
-        assert not [
-            request for request in fake_pan123.requests[before:]
-            if request[0] in ('DELETE', 'PUT')]
-
-    @pytest.mark.trio
-    async def test_an_unusable_remote_field_stops_the_run(
-            self, workspace, fake_pan123, webdav_credentials, run_dir):
-        """A broken DirectBaseUrl is a ConfigError before any request."""
-        remote = make_webdav_remote(
-            fake_pan123, DirectBaseUrl='ftp://vip.example/pack')
-        config = write_config(run_dir, make_model({'pan123': remote}))
-        with pytest.raises(ConfigError, match='DirectBaseUrl'):
-            await UploadRun(config, client=fake_pan123.client()).run()
-        assert fake_pan123.requests == []

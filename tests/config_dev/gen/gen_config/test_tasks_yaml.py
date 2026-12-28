@@ -9,7 +9,7 @@ formatted, never filled.
 
 from alasio.logger import logger
 from alasio.testing.filesystem import fs  # noqa: F401
-from tests.config_dev.gen.helpers import GitAddSpy, make_alasio_generator, make_generator
+from tests.config_dev.gen.helpers import GitAddSpy, fake_root, make_alasio_generator, make_generator
 
 
 class TestTasksYamlCreate:
@@ -35,7 +35,12 @@ Device:
   args:
     Serial: 127.0.0.1:5555
 """)
-        gen.generate()
+        with logger.mock_capture_writer() as capture:
+            gen.generate()
+        assert capture.concat() == f"""\
+INFO | Write file {gen.model_file}
+INFO | Write file {gen.i18n_file}
+"""
         assert not gen.tasks_file.exists()
 
     def test_missing_args_yaml_does_not_create_tasks_yaml(self, fs):
@@ -64,7 +69,13 @@ Other:
   groups:
     Group:
 """)
-        gen.generate()
+        with logger.mock_capture_writer() as capture:
+            gen.generate()
+        assert capture.concat() == f"""\
+INFO | Write file {gen.model_file}
+INFO | Write file {gen.i18n_file}
+INFO | Write file {gen.tasks_file}
+"""
         assert gen.tasks_file.atomic_read_text() == """\
 Task:
   groups:
@@ -77,7 +88,18 @@ Other:
 
     def test_empty_tasks_yaml_is_not_rewritten(self, fs):
         """The empty tasks yaml created by the first run is not rewritten."""
-        make_generator(fs, yaml="Group:\n  args:\n    X: 1\n").generate()
+        with logger.mock_capture_writer() as capture:
+            make_generator(fs, yaml="""\
+Group:
+  args:
+    X: 1
+""").generate()
+        root = fake_root(fs)
+        assert capture.concat() == f"""\
+INFO | Write file {root}module/config/testnav/testnav.tasks.yaml
+INFO | Write file {root}module/config/testnav/testnav_model.py
+INFO | Write file {root}module/config/testnav/testnav_i18n.json
+"""
         gitadd = GitAddSpy()
         gen = make_generator(fs, yaml=None)
         with logger.mock_capture_writer() as capture:

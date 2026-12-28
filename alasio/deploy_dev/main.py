@@ -447,6 +447,14 @@ class DeployServer:
                 f'to a config file and fill it')
             return []
 
+        # a valid config written by an older model is rewritten to the format
+        # of the current model before it runs, so the fields and help comments
+        # the model added reach the file without an edit by hand
+        for _file, _kind, config in configs:
+            if config.errors:
+                continue
+            config.write()
+
         count = len(configs)
         plural = 's' if count > 1 else ''
         logger.info(f'Running {count} config{plural} of "{env.PROJECT_ROOT}"')
@@ -664,6 +672,10 @@ def main(argv=None):
             directory or the configuration of a config are not usable
     """
     args = parse_args(argv)
+    # deploy logs may be published: traceback locals may hold credentials read
+    # from the environment (COS secret key, 123pan password), so leave them out
+    # for the whole run. Game scripts keep the default locals for debugging.
+    logger.mute_traceback_locals()
     if args.root:
         env.set_project_root(args.root)
     # the check runs before the first log line: opening the log file creates
